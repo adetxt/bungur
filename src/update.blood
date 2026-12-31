@@ -1,0 +1,308 @@
+/// Finding, fetching and installing a newer release.
+namespace bungur
+
+/// The GitHub repository whose releases are offered.
+const RELEASES: str = "adetxt/bungur"
+
+@derive(Eq, Show)
+pub struct Asset { pub name: str, pub url: str, pub size: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str
+    pub page: str = ""
+    /// Unix seconds, 0 when unknown.
+    pub published: i64 = 0
+    pub package: Option<Asset> = .None
+    pub checksum: Option<Asset> = .None
+}
+
+@derive(Eq, Show)
+pub enum Update {
+    Idle
+    /// `quiet` checks run on their own and stay invisible until they find something.
+    Checking { quiet: bool }
+    Found { release: Release }
+    UpToDate { since: i64 }
+    Failed { why: str }
+    Downloading { release: Release, got: u64 }
+    Preparing(u64)
+    /// Copied beside the app, waiting for a restart.
+    Ready { staged: str, version: str }
+}
+
+/// The text of the pill at the bottom right; empty when there is none.
+pub fn Update.text(u: Update) -> str {
+    match u {
+        .Idle => ""
+        .Checking { quiet } => if quiet { "" } else { "Checking for Updates…" }
+        .Found { release } => "Update Available: ${release.version}"
+        .UpToDate { .. } => "No Updates Available"
+        .Failed { why } => why.clone()
+        .Downloading { release, got } => if release.fraction(got) is .Some(f) { "Downloading: ${percent(f)}%" } else { "Downloading…" }
+        .Preparing(share) => "Preparing: $share%"
+        .Ready { .. } => "Restart to Complete Update"
+    }
+}
+
+/// The longer line the command palette shows.
+pub fn Update.description(u: Update) -> str {
+    match u {
+        .Idle => ""
+        .Checking { .. } => "Please wait while we check for available updates"
+        .Found { .. } => "Download and install the latest version"
+        .UpToDate { .. } => "You are running the latest version"
+        .Failed { .. } => "An error occurred during the update process"
+        .Downloading { .. } => "Downloading the update package"
+        .Preparing(_) => "Extracting and preparing the update"
+        .Ready { version, .. } => "The update is ready. Version: $version"
+    }
+}
+
+fn percent(f: f64) -> u64 { (f * 100.0 + 0.5).to_u64() }
+
+/// How much of the package has arrived, when its size is known.
+pub fn Release.fraction(r: Release, got: u64) -> Option<f64> {
+    let .Some(a) = r.package else { return .None }
+    if a.size == 0 { .None } else { .Some(std.num.min(got.to_f64() / a.size.to_f64(), 1.0)) }
+}
+
+@derive(Copy, Eq)
+enum PartKind { Number, Text, Separator }
+
+fn part_kind(b: u8) -> PartKind {
+    if b >= '0' && b <= '9' { return .Number }
+    if b >= 128u8 || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { .Text } else { .Separator }
+}
+
+/// Runs of digits and of letters, and single separators.
+fn version_parts(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < v.len() {
+        let kind = part_kind(v.byte(from))
+        let end = from + 1
+        while kind != PartKind.Separator && end < v.len() && part_kind(v.byte(end)) == kind { end += 1 }
+        out.push(v[from..end].clone())
+        from = end
+    }
+    out
+}
+
+/// Whether version `a` comes after `b`. Numbers compare as numbers and letters sort below them, so `1.0b1`
+/// comes before `1.0`.
+pub fn is_newer(a: str, b: str) -> bool {
+    let pa = version_parts(a)
+    let pb = version_parts(b)
+    for i in 0..std.num.min(pa.len(), pb.len()) {
+        let ka = part_kind(pa[i].byte(0))
+        let kb = part_kind(pb[i].byte(0))
+        if ka != kb { return if ka == PartKind.Text || kb == PartKind.Text { kb == PartKind.Text } else { ka == PartKind.Number } }
+        if ka == PartKind.Separator { continue }
+        let x = if ka == PartKind.Number { without_zeros(pa[i]) } else { pa[i].clone() }
+        let y = if ka == PartKind.Number { without_zeros(pb[i]) } else { pb[i].clone() }
+        if x == y { continue }
+        if ka == PartKind.Number && x.len() != y.len() { return x.len() > y.len() }
+        return x.cmp(y) == Ordering.Greater
+    }
+    if pa.len() == pb.len() { return false }
+    // The longer one is newer unless it goes on with letters.
+    if pa.len() > pb.len() { part_kind(pa[pb.len()].byte(0)) != PartKind.Text } else { part_kind(pb[pa.len()].byte(0)) == PartKind.Text }
+}
+
+fn without_zeros(n: str) -> str {
+    let i: u64 = 0
+    while i < n.len() && n.byte(i) == '0' { i += 1 }
+    n[i..n.len()].clone()
+}
+
+/// Reads GitHub's answer about the latest release. `.None` means there is nothing newer than `current`.
+pub fn read_release(r: Reply, current: str) -> Result<Option<Release>, str> {
+    match r.status {
+        200u32 => {}
+        404u32 => return .Ok(.None)
+        429u32 => return .Err("GitHub is limiting update checks right now. Try again later.")
+        403u32 => if r.header("x-ratelimit-remaining") == .Some("0") || r.header("retry-after") is .Some(_) { return .Err("GitHub is limiting update checks right now. Try again later.") } else { return .Err("GitHub returned an unexpected response (HTTP 403).") }
+        _ => return .Err("GitHub returned an unexpected response (HTTP ${r.status}).")
+    }
+    try {
+        let c = std.json.Cursor.new(r.body.view_of())
+        let tag = c.field("tag_name")?.as_str()?
+        if c.bool_or("draft", false)? || c.bool_or("prerelease", false)? { return .Ok(.None) }
+        let version = if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag }
+        let digits = false
+        for i in 0..version.len() { if part_kind(version.byte(i)) == PartKind.Number { digits = true } }
+        if !digits { return .Err("The release information from GitHub couldn't be read.") }
+        if !is_newer(version, current) { return .Ok(.None) }
+        let assets: Vec<Asset> = []
+        if c.opt_field("assets")? is .Some(list) {
+            let items = list
+            while items.next_elem()? is .Some(a) { assets.push(Asset { name: a.field("name")?.as_str()?, url: a.field("browser_download_url")?.as_str()?, size: a.u64_or("size", 0)? }) }
+        }
+        let out = Release { version, page: c.field("html_url")?.as_str()? }
+        if c.opt_str("published_at")? is .Some(when) { out.published = std.time.parse_rfc3339(when)?.ns / 1_000_000_000 }
+        for a in assets {
+            // A name with a slash could write outside the update folder.
+            if out.package is .None && a.name.ends_with(PACKAGE_END) && !a.name.contains("/") && !a.name.starts_with(".") { out.package = .Some(a.clone()) }
+        }
+        let .Some(p) = out.package else { return .Err("The latest release has no installable package for this platform.") }
+        for a in assets { if a.name == "${p.name}.sha256" { out.checksum = .Some(a.clone()) } }
+        .Ok(.Some(out))
+    } catch {
+        std.json.Bad { .. } => .Err("The release information from GitHub couldn't be read.")
+        std.Malformed { .. } => .Err("The release information from GitHub couldn't be read.")
+    }
+}
+
+const PACKAGE_END: str = ".dmg"
+
+/// Asks GitHub for a newer release. Blocks.
+pub fn check_release(current: str) -> Result<Option<Release>, str> needs { std.sys.Process } {
+    let q = Request { url: "https://api.github.com/repos/$RELEASES/releases/latest", headers: ["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28", "User-Agent: Bungur"] }
+    match fetch(q) { .Some(r) => read_release(r, current), .None => .Err("Couldn't reach GitHub. Check your connection and try again.") }
+}
+
+/// The digest in `shasum` output or a bare one, in lower case.
+pub fn parse_checksum(text: str) -> Option<str> {
+    let t = text.trim()
+    let end: u64 = 0
+    while end < t.len() && t.byte(end) > 32u8 { end += 1 }
+    let sum = std.text.ascii_lower_str(t[0..end].clone())
+    if sum.len() != 64 { return .None }
+    for i in 0..64 { if !((sum.byte(i) >= '0' && sum.byte(i) <= '9') || (sum.byte(i) >= 'a' && sum.byte(i) <= 'f')) { return .None } }
+    .Some(sum)
+}
+
+/// Where the package of `r` is put while it arrives. Removing that file stops the download.
+pub fn part_path(folder: str, r: Release) -> str { "$folder/${if r.package is .Some(p) { p.name.clone() } else { "update" }}" }
+
+/// Downloads the package of `r` into `folder` and compares it with its published checksum. Blocks.
+pub fn download(r: Release, folder: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let .Some(p) = r.package else { return .Err("The latest release has no installable package for this platform.") }
+    let unchecked = "The release doesn't publish a checksum for its package, so it won't be installed."
+    let .Some(c) = r.checksum else { return .Err(unchecked) }
+    let .Some(sums) = fetch(Request { url: c.url.clone(), headers: ["User-Agent: Bungur"], limit: 4096, redirects: true }) else { return .Err("Couldn't reach GitHub. Check your connection and try again.") }
+    let text = std.text.from_utf8_slice(sums.body) catch { std.Malformed { .. } => return .Err(unchecked) }
+    let .Some(want) = parse_checksum(text) else { return .Err(unchecked) }
+    let to = part_path(folder, r)
+    if !write_file(to, "") { return .Err("The update couldn't be downloaded: couldn't write the file") }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--connect-timeout", "10", "--speed-limit", "1", "--speed-time", "30", "-A", "Bungur", "-o", to.clone(), "--", p.url.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let ok = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false })?
+        if !watch_download(mut child, to) {
+            child.abort()
+            false
+        } else { child.close_exit()? == (std.sys.Exit.Code { code: 0u8 }) }
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        drop_file(to)
+        return .Err("Couldn't reach GitHub. Check your connection and try again.")
+    }
+    let sum = run_tool("/usr/bin/shasum", ["-a", "256", "--", to.clone()], "", 300, 65_536)
+    if sum is .Some(s) && s.code == 0i32 && parse_checksum(s.out) == .Some(want) { return .Ok(to) }
+    drop_file(to)
+    .Err("The downloaded update didn't match its published checksum and was discarded.")
+}
+
+/// Waits for curl; false when the file was removed, which is how a download is cancelled.
+fn watch_download(mut child: std.sys.IoChild, to: str) -> bool needs { std.sys.Fs } {
+    loop {
+        let done = try { child.wait_within(200_000_000)? } catch { std.sys.IoError { .. } => return false }
+        if done is .Some(_) { return true }
+        if !exists(to) { return false }
+    }
+}
+
+pub fn drop_file(path: str) needs { std.sys.Fs } {
+    // A file that is already gone is what was wanted.
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// The app bundle that holds this program, when it runs from one.
+pub fn running_bundle() -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let path = std.sys.Fs.resolve(std.os.self_path() ?? "") catch { std.sys.IoError { .. } => return .None }
+    let at = path.find(".app/Contents/MacOS/") catch { NotFound => return .None }
+    .Some(path[0..at + 4].clone())
+}
+
+fn bundle_id(app: str) -> str needs { std.sys.Process } {
+    match run_tool("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", "$app/Contents/Info.plist"], "", 10, 4096) { .Some(r) => if r.code == 0i32 { r.out.trim() } else { "" }, .None => "" }
+}
+
+fn said(r: Option<Ran>) -> str { match r { .Some(x) => x.err.trim(), .None => "it did not finish" } }
+
+fn fine(r: Option<Ran>) -> bool { r is .Some(x) && x.code == 0i32 }
+
+/// Copies the app out of the disk image `package` and puts it beside `bundle`. It must be the same app and
+/// its signature must hold. `done` hears how far it is, in percent. Blocks.
+pub fn stage(package: str, bundle: str, folder: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+    report(done, 0)
+    let at = "$folder/mount"
+    if (try std.sys.Fs.make_dir_all(at)).is_err() { return .Err("Couldn't prepare the update.") }
+    let opened = run_tool("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", at.clone(), package.clone()], "", 120, 1_048_576)
+    if !fine(opened) { return .Err("Couldn't open the update package: ${said(opened)}") }
+    report(done, 20)
+    let out = stage_from(at, bundle, done)
+    let _ = run_tool("/usr/bin/hdiutil", ["detach", "-force", at], "", 60, 1_048_576)
+    out
+}
+
+fn report(done: std.sync.Channel<Done>, share: u64) needs { Waker } { if done.send(Done.Prepared(share)).is_ok() { Waker.wake() } }
+
+fn stage_from(at: str, bundle: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+    let source = ""
+    let entries = try { std.sys.Fs.list(at)? } catch { std.sys.IoError { .. } => return .Err("The update does not contain an app.") }
+    for e in entries { if source.is_empty() && e.name.ends_with(".app") { source = "$at/${e.name}" } }
+    if source.is_empty() { return .Err("The update does not contain an app.") }
+    let id = bundle_id(source)
+    if id.is_empty() { return .Err("The update does not contain a valid app.") }
+    if id != bundle_id(bundle) { return .Err("The update is for a different app.") }
+    report(done, 40)
+    let parent = std.path.parent(bundle) catch { NotFound => return .Err("The running app has no folder.") }
+    let staged = "$parent/.${base_name(bundle)}.update"
+    if (try std.sys.Fs.remove_tree(staged)).is_err() { return .Err("Bungur can't write to $parent.") }
+    let copied = run_tool("/usr/bin/ditto", [source, staged.clone()], "", 300, 1_048_576)
+    if !fine(copied) { return .Err("Bungur can't write to $parent: ${said(copied)}") }
+    report(done, 80)
+    let signed = run_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.clone()], "", 120, 1_048_576)
+    if !fine(signed) {
+        let _ = try std.sys.Fs.remove_tree(staged)
+        return .Err("The update's signature is not valid: ${said(signed)}")
+    }
+    let _ = run_tool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged.clone()], "", 60, 1_048_576)
+    report(done, 100)
+    .Ok(staged)
+}
+
+// Waits for the old app to end, swaps the new one in, puts the old one back if that fails, and opens the result.
+// Arguments: process, bundle, staged copy, backup.
+const SWAP: str = r##"
+while kill -0 "$1" 2>/dev/null; do sleep 0.1; done
+rm -rf "$4"
+if mv "$2" "$4"; then
+    if mv "$3" "$2"; then rm -rf "$4"; else mv "$4" "$2"; fi
+fi
+"${5:-/usr/bin/open}" "$2"
+"##
+
+/// Starts the helper that swaps `staged` in once process `pid` has ended. `opener` replaces `open` in tests.
+pub fn start_swap(pid: u32, bundle: str, staged: str, opener: str) -> bool needs { std.sys.Process } {
+    let words: Vec<str> = ["/bin/sh", "-c", SWAP, "bungur-update", "$pid", bundle.clone(), staged.clone(), "$staged.previous", opener.clone()]
+    start_apart(words, "/")
+}
+
+/// Whether an automatic check should run: never when `auto-update` is off, else once a day.
+pub fn check_due(mode: str, last: i64, now: i64) -> bool { mode != "off" && (last <= 0 || last > now || now - last >= 86_400) }
+
+/// `4.3 MB`, as Finder counts.
+pub fn file_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes bytes" }
+    if bytes < 1_000_000 { return "${(bytes + 500) / 1000} KB" }
+    let tenths = (bytes + 50_000) / 100_000
+    if tenths < 10_000 { return "${tenths / 10}.${tenths % 10} MB" }
+    let hundredths = (bytes + 5_000_000) / 10_000_000
+    "${hundredths / 100}.${(hundredths % 100) / 10}${hundredths % 10} GB"
+}

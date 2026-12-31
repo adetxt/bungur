@@ -1,0 +1,115 @@
+namespace bungur
+
+/// A pane 20 cells wide and 5 high, each cell 10 by 20 points, showing `text`.
+fn shown(text: str) -> Pane {
+    let state = termview.PaneState.with_scrollback(5, 20, .Dark, 100, termview.HostPlatform.current())
+    state.metrics.cell_w = 10.0
+    state.metrics.cell_h = 20.0
+    state.metrics.pad_x = 0.0
+    state.metrics.pad_y = 0.0
+    let asked: Vec<termview.PaneAction> = []
+    state.feed(std.bytes.of_str(text), 0, mut asked)
+    Pane { id: 1, state: move state, font_pt: 13.0, pointer: (0.0, 0.0), fitted: ui.Size { w: 200.0, h: 100.0 } }
+}
+
+const S: u64 = 1_000_000_000
+
+fn ends() -> str { Config {}.word_ends }
+
+fn spot_at(row: u64, col: u64) -> vt.AbsPoint { vt.AbsPoint { abs_row: row, col } }
+
+test "a drag takes the cells it covers by more than half" {
+    let p = shown("hello world")
+    p.press(12.0, 5.0, vt.KeyMods.none(), S, ends())
+    assert p.state.selection is .None
+    p.pull(14.0, 5.0, false, ends())
+    assert p.state.selection is .None
+    // From early in the second cell to late in the fifth.
+    p.pull(47.0, 5.0, false, ends())
+    assert p.state.term.selected_text() == "ello"
+    p.pull(44.0, 5.0, false, ends())
+    assert p.state.term.selected_text() == "ell"
+    // Backwards, the cell of the press is left out.
+    p.pull(2.0, 5.0, false, ends())
+    assert p.state.term.selected_text() == "h"
+}
+
+test "a drag with Option held takes a block" {
+    let p = shown("abcdef\r\nghijkl\r\nmnopqr")
+    p.press(12.0, 5.0, vt.KeyMods.none(), S, ends())
+    p.pull(38.0, 45.0, true, ends())
+    assert p.state.term.selected_text() == "bcd\nhij\nnop"
+}
+
+test "two presses take a word, also across rows, and three the line" {
+    let p = shown("  see aaaaaaaaaa/bbbbbbbbbb now  \r\nnext")
+    p.press(85.0, 5.0, vt.KeyMods.none(), S, ends())
+    p.press(85.0, 5.0, vt.KeyMods.none(), S + 100_000_000, ends())
+    assert p.state.term.selected_text() == "aaaaaaaaaa/bbbbbbbbbb"
+    p.press(85.0, 5.0, vt.KeyMods.none(), S + 200_000_000, ends())
+    assert p.state.term.selected_text() == "see aaaaaaaaaa/bbbbbbbbbb now"
+    // Too late to count as another one.
+    p.press(85.0, 5.0, vt.KeyMods.none(), 2 * S, ends())
+    assert p.state.selection is .None
+}
+
+test "a drag after two presses goes on by words" {
+    let p = shown("one two three four")
+    p.press(55.0, 5.0, vt.KeyMods.none(), S, ends())
+    p.press(55.0, 5.0, vt.KeyMods.none(), S + 1, ends())
+    p.pull(95.0, 5.0, false, ends())
+    assert p.state.term.selected_text() == "two three"
+    p.pull(5.0, 5.0, false, ends())
+    assert p.state.term.selected_text() == "one two"
+}
+
+test "nothing is picked where nothing was written" {
+    let p = shown("ab")
+    p.press(105.0, 45.0, vt.KeyMods.none(), S, ends())
+    p.press(105.0, 45.0, vt.KeyMods.none(), S + 1, ends())
+    assert p.state.selection is .None
+}
+
+test "Shift and a press later on moves the end of the selection" {
+    let p = shown("hello world")
+    p.press(2.0, 5.0, vt.KeyMods.none(), S, ends())
+    p.pull(28.0, 5.0, false, ends())
+    assert p.state.term.selected_text() == "hel"
+    p.press(48.0, 5.0, vt.KeyMods { shift: true, ..vt.KeyMods.none() }, 3 * S, ends())
+    assert p.state.term.selected_text() == "hello"
+}
+
+test "three presses with Control take what a command wrote" {
+    let p = shown("\u{1b}]133;A\u{7}$ \u{1b}]133;B\u{7}ls\r\n\u{1b}]133;C\u{7}one\r\ntwo\r\n\u{1b}]133;D;0\u{7}\u{1b}]133;A\u{7}$ ")
+    assert output_at(p.state.term, spot_at(1, 1)) is .Some(o) && o.0 == spot_at(1, 0) && o.1 == spot_at(2, 2)
+    assert output_at(p.state.term, spot_at(0, 2)) is .None
+    // The line of the command stops at the prompt.
+    assert line_at(p.state.term, spot_at(0, 2), false) == .Some((spot_at(0, 2), spot_at(0, 3)))
+}
+
+test "a drag at the edge scrolls" {
+    let p = shown("a")
+    p.press(12.0, 5.0, vt.KeyMods.none(), S, ends())
+    p.pull(12.0, 50.0, false, ends())
+    assert p.glides() == 0
+    p.pull(12.0, 0.5, false, ends())
+    assert p.glides() == 1
+    p.pull(12.0, 99.5, false, ends())
+    assert p.glides() == -1
+}
+
+test "a link is found across rows and in what a program declares" {
+    let p = shown("go https://example.com/a/b ok\r\n\u{1b}]8;;https://x.io/\u{7}here\u{1b}]8;;\u{7} ./a.rs:3")
+    let c = Config {}
+    let .Some(l) = p.find_link(c, [], 5, 0) else { assert false; return }
+    assert l.to == .Url("https://example.com/a/b") && l.spans.len() == 2
+    assert l.spans[0] == termview.HoverSpan { row: 0, start_col: 3, end_col: 20 }
+    assert l.spans[1] == termview.HoverSpan { row: 1, start_col: 0, end_col: 6 }
+    assert l.covers(2, 1) && !l.covers(7, 1)
+    let .Some(m) = p.find_link(c, [], 1, 2) else { assert false; return }
+    assert m.marked && m.to == .Url("https://x.io/") && m.spans == [termview.HoverSpan { row: 2, start_col: 0, end_col: 4 }]
+    let .Some(f) = p.find_link(c, [], 6, 2) else { assert false; return }
+    assert f.to == .Path("./a.rs:3")
+    c.link_url = false
+    assert p.find_link(c, [], 6, 2) is .None
+}

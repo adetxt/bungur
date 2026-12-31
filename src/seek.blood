@@ -1,0 +1,97 @@
+/// The find bar of a terminal. It stays open while the terminal has the keys.
+namespace bungur
+
+const EDGE: f32 = 12.0
+const SEEK_W: f32 = 352.0
+const SEEK_H: f32 = 32.0
+
+/// What is typed in the find bar, and whether the keys go there.
+pub struct Seek { pub line: Line, pub keyed: bool = true }
+
+/// Where the find bar lies in a pane whose place is `r`.
+pub fn seek_place(r: Rect) -> Rect {
+    let w = std.num.max(std.num.min(SEEK_W, r.w - 2.0 * EDGE), 0.0)
+    Rect { x: r.x + r.w - EDGE - w, y: r.y + EDGE, w, h: SEEK_H }
+}
+
+/// Which match is shown and how many there are, the newest being the first.
+pub fn seek_count(f: termview.FindBar) -> str {
+    let n = f.matches.len()
+    if f.query.is_empty() { "" } else if f.active < n { "${n - f.active}/$n" } else { "-/$n" }
+}
+
+fn draw_seek(l: Look, p: Pane, r: Rect, mut v: ui.View<Msg>) {
+    let .Some(s) = p.seek else { return }
+    let place = seek_place(r)
+    let skin = v.style(ui.Style { bg: .Some(ui.Color.scale_alpha(l.bg, 0.92)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(l.bg, l.ink, 0.18)), radius: 8.0, overlay: true, clip_children: true })
+    v.stack_at("seek", p.id, at(place.x, place.y)) { mut v =>
+        v.row("bar", ui.Box { w: pt(place.w), h: pt(place.h), gap: 6.0, align: .Center, style: skin, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            hold(mut v)
+            v.row("text", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                if s.keyed || s.line.text.is_empty() { edit_line(l, s.line, "Search", 13.0, mut v) } else { v.text_box("still", s.line.text, .Fill, pt(17.0), words(mut v, l.ink, 13.0, ui.FACE_REGULAR)) }
+            }
+            v.row("count", ui.Box { w: pt(36.0), h: .Fill, align: .Center }) { mut v => v.text("text", if p.state.finding is .Some(f) { seek_count(f) } else { "" }, words(mut v, l.quiet, 12.0, ui.FACE_REGULAR)) }
+            icon_button(l, "older", "chevron.up", "Previous match", 20.0, 10.0, Msg.SeekStep { pane: p.id, older: true }, mut v)
+            icon_button(l, "newer", "chevron.down", "Next match", 20.0, 10.0, Msg.SeekStep { pane: p.id, older: false }, mut v)
+            icon_button(l, "close", "xmark", "Close", 20.0, 10.0, Msg.SeekEnd(p.id), mut v)
+        }
+    }
+}
+
+/// Whether the keys go to the find bar of the pane in front.
+fn App.seeking(a: App, li: u64) -> bool { if a.front(li) is .Some(p) && a.lives[li].win.panes[p].seek is .Some(s) { s.keyed } else { false } }
+
+/// Opens the find bar, or gives it the keys again. It starts with `text`, or else with a selected line.
+fn App.start_seek(mut a: App, li: u64, text: Option<str>) {
+    let .Some(p) = a.front(li) else { return }
+    let first = text.clone()
+    if first is .None && a.selected(li, .Plain, true) is .Some(s) && !s.contains("\n") { first = .Some(s) }
+    if first is .Some(s) {
+        a.lives[li].win.panes[p].seek = .Some(Seek { line: Line.of(s) })
+        a.lives[li].win.panes[p].state.set_find_query(s)
+    } else if a.lives[li].win.panes[p].seek is .Some(s) { a.lives[li].win.panes[p].seek = .Some(Seek { line: Line.of(s.line.text) }) } else {
+        a.lives[li].win.panes[p].seek = .Some(Seek { line: Line {} })
+        a.lives[li].win.panes[p].state.set_find_query("")
+    }
+    a.edit_seek(li) { mut line => line.all = !line.text.is_empty() }
+}
+
+/// Changes the line of the find bar, and searches again when its text is another one.
+fn App.edit_seek(mut a: App, li: u64, change: |mut Line| -> ()) {
+    let .Some(p) = a.front(li) else { return }
+    let .Some(s) = std.mem.replace(mut a.lives[li].win.panes[p].seek, .None) else { return }
+    let line = s.line
+    let was = line.text.clone()
+    change(mut line)
+    if line.text != was { a.lives[li].win.panes[p].state.set_find_query(line.text) }
+    a.lives[li].win.panes[p].seek = .Some(Seek { line: move line, keyed: s.keyed })
+    a.lives[li].dirty = true
+}
+
+fn App.end_seek(mut a: App, li: u64, p: u64) {
+    a.lives[li].win.panes[p].seek = .None
+    a.lives[li].win.panes[p].state.end_find()
+    a.lives[li].dirty = true
+}
+
+fn App.seek_step(mut a: App, li: u64, p: u64, older: bool) {
+    if a.lives[li].win.panes[p].seek is .None { return }
+    a.lives[li].win.panes[p].state.find_next(older)
+    a.lives[li].dirty = true
+}
+
+/// A key that goes to the find bar.
+fn App.seek_key(mut a: App, li: u64, c: Chord) {
+    let .Some(p) = a.front(li) else { return }
+    if c.key == .Escape { a.end_seek(li, p) } else if c.key == .Enter { a.seek_step(li, p, !c.shift) } else { a.edit_seek(li) { mut line => { let _ = line.key(c) } } }
+}
+
+fn App.seek_text(mut a: App, li: u64, text: str) { if !text.is_empty() { a.edit_seek(li) { mut line => line.insert(text) } } }
+
+/// Gives the keys to the find bar of pane `p`, or back to its terminal.
+fn App.key_seek(mut a: App, li: u64, p: u64, on: bool) {
+    if std.mem.replace(mut a.lives[li].win.panes[p].seek, .None) is .Some(s) {
+        if s.keyed != on { a.lives[li].dirty = true }
+        a.lives[li].win.panes[p].seek = .Some(Seek { line: s.line, keyed: on })
+    }
+}

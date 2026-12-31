@@ -1,0 +1,54 @@
+namespace bungur
+
+test "splits survive a round trip" {
+    let s = Splits.single(1)
+    assert s.insert(1, 2, .Right)
+    assert s.insert(2, 3, .Down)
+    s.set_ratio(s.root, 0.3, 1000.0)
+    let nodes = save_splits(s, { p => "/dir/${p}" })
+    let next: u64 = 10
+    let dirs: Vec<str> = []
+    let .Some(back) = load_splits(nodes, { d => dirs.push(d.clone()); next += 1; next }) else { assert false; return }
+    assert back.panes().len() == 3
+    assert dirs.len() == 3
+    let got = save_splits(back, { _ => "" })
+    assert got[0].ratio > 0.29 && got[0].ratio < 0.31
+    assert got[0].beside
+}
+
+test "damaged trees are refused" {
+    let leaf = SavedNode { cwd: "/" }
+    let twice = [SavedNode { split: true, a: 1, b: 1 }, leaf.clone()]
+    let cycle = [SavedNode { split: true, a: 0, b: 1 }, leaf.clone()]
+    let past = [SavedNode { split: true, a: 1, b: 9 }, leaf.clone()]
+    let stray = [leaf.clone(), leaf.clone()]
+    assert load_splits(twice, { _ => 1 }) is .None
+    assert load_splits(cycle, { _ => 1 }) is .None
+    assert load_splits(past, { _ => 1 }) is .None
+    assert load_splits(stray, { _ => 1 }) is .None
+    assert load_splits([], { _ => 1 }) is .None
+}
+
+test "state encodes and decodes" {
+    let s = SavedState { sidebar: false, sidebar_width: 300.0 }
+    s.windows.push(SavedWindow { title: "a \"b\"", tabs: [SavedTab { title: "x", nodes: [SavedNode { cwd: "/tmp" }] }] })
+    let .Some(back) = decode_state(std.json.encode(s)) else { assert false; return }
+    assert back == s
+    assert decode_state("not json") is .None
+    assert decode_state("{\"version\":9}") is .None
+}
+
+test "unusable windows are dropped on load" {
+    let s = SavedState {}
+    s.windows.push(SavedWindow {})
+    s.windows.push(SavedWindow { w: 1.0, tabs: [SavedTab {}] })
+    let .Some(back) = decode_state(std.json.encode(s)) else { assert false; return }
+    assert back.windows.is_empty()
+}
+
+test "the closed list is newest first and bounded" {
+    let s = SavedState {}
+    for i in 0..25 { remember_closed(mut s, SavedWindow { title: "${i}", tabs: [SavedTab {}] }) }
+    assert s.closed.len() == MAX_CLOSED
+    assert s.closed[0].title == "24"
+}

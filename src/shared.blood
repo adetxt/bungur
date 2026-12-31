@@ -1,0 +1,307 @@
+/// What the whole app knows and every window shows: git state, quota, updates and pictures.
+namespace bungur
+
+/// What is known of one folder that a terminal is in.
+@derive(Eq, Show)
+pub struct Folder {
+    pub path: str
+    pub status: Option<GitStatus> = .None
+    /// The last reading failed; `status` is from before.
+    pub failed: bool = false
+    pub known: bool = false
+    pub busy: bool = false
+    pub asked: u64 = 0
+}
+
+/// A pull request lookup for a branch of a checkout.
+pub struct Lookup { pub root: str, pub branch: str, pub pull: Option<Pull> = .None, pub busy: bool = false, pub next: u64 = 0 }
+
+/// The app-wide state each window draws from. Every window holds a copy.
+pub struct Shared {
+    pub folders: Vec<Folder> = []
+    pub meters: Vec<Meter> = [Meter { provider: .Codex }, Meter { provider: .Claude }]
+    pub update: Update = .Idle
+    pub apps: Vec<AppInfo> = []
+    pub opener: Option<AppInfo> = .None
+    pub tracker: bool = true
+    pub plus_in_title: bool = false
+    /// Unix seconds moved into the local zone, for the texts that count down.
+    pub now: i64 = 0
+    pub zone: i64 = 0
+}
+
+pub fn Shared.folder(s: Shared, path: str) -> Option<Folder> {
+    for f in s.folders { if f.path == path { return .Some(f.clone()) } }
+    .None
+}
+
+/// A picture that windows upload the first time they draw it.
+pub struct Art { pub name: str, pub px: u64, pub rgba: Vec<u8> }
+
+/// How often a folder is read, and how often the list of folders is looked over.
+const STATUS_EVERY: u64 = 2_000_000_000
+
+/// Gives every window the current state.
+pub fn App.publish(mut a: App) needs { std.sys.Clock, Mac } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    a.shared.zone = Mac.zone(now)
+    a.shared.now = now + a.shared.zone
+    a.shared.tracker = a.saved.tracker
+    a.shared.plus_in_title = a.saved.plus_in_title
+    a.shared.opener = pick_opener(a.shared.apps, a.saved.opener)
+    for li in 0..a.lives.len() {
+        a.lives[li].win.shared = a.shared.clone()
+        a.lives[li].dirty = true
+    }
+}
+
+/// The chosen application, or the first one when none was chosen.
+pub fn pick_opener(apps: [AppInfo], path: str) -> Option<AppInfo> {
+    for x in apps { if x.path == path { return .Some(x.clone()) } }
+    if !path.is_empty() {
+        let name = base_name(path)
+        return .Some(AppInfo { name: if name.ends_with(".app") { name[0..name.len() - 4].clone() } else { name }, path: path.clone() })
+    }
+    if apps.len() > 0 { .Some(apps[0].clone()) } else { .None }
+}
+
+/// Hands out the background work that is due.
+pub fn App.poll(mut a: App, now: u64) needs { std.sys.Clock, Mac, Tty, std.sys.Fs } {
+    if now - a.looked_at >= 1_000_000_000 { a.looked_at = now; a.look_folders() }
+    let wanted: Vec<str> = []
+    for l in a.lives {
+        if l.closed || !l.visible { continue }
+        for t in l.win.tabs.items { if l.win.pane_index(t.focus) is .Some(p) && !l.win.panes[p].cwd.is_empty() && !wanted.contains(l.win.panes[p].cwd) { wanted.push(l.win.panes[p].cwd.clone()) } }
+    }
+    let i: u64 = 0
+    while i < a.shared.folders.len() {
+        if wanted.contains(a.shared.folders[i].path) { i += 1 } else { let _ = a.shared.folders.try_remove(i) }
+    }
+    for path in wanted {
+        let at: Option<u64> = .None
+        for k in 0..a.shared.folders.len() { if a.shared.folders[k].path == path { at = .Some(k) } }
+        if at is .None {
+            a.shared.folders.push(Folder { path: path.clone() })
+            at = .Some(a.shared.folders.len() - 1)
+        }
+        let k = at ?? 0
+        if a.shared.folders[k].busy || (a.shared.folders[k].asked != 0 && now - a.shared.folders[k].asked < STATUS_EVERY) { continue }
+        a.shared.folders[k].busy = true
+        a.shared.folders[k].asked = now
+        a.todo.push(Job.Status { folder: path.clone() })
+    }
+    if a.online { a.poll_online(now) }
+}
+
+fn App.poll_online(mut a: App, now: u64) needs { std.sys.Clock } {
+    let quiet = a.quiet_until
+    for i in 0..a.lookups.len() {
+        if a.lookups[i].busy || now < a.lookups[i].next { continue }
+        a.lookups[i].busy = true
+        a.todo.push(Job.Pull { root: a.lookups[i].root.clone(), branch: a.lookups[i].branch.clone(), quiet_until: quiet })
+    }
+    let wall = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let footer = false
+    for l in a.lives { if l.visible && !l.closed && l.win.side() > 0.0 { footer = true } }
+    if footer && a.saved.tracker {
+        for i in 0..a.shared.meters.len() { a.measure(i, wall, false, false) }
+    }
+    if a.checks_at != 0 && now >= a.checks_at {
+        a.checks_at = now + 3_600_000_000_000
+        if check_due(a.cfg.auto_update, a.saved.last_check, wall) && a.shared.update is .Idle { a.start_check(true) }
+    }
+    if a.shared.update is .UpToDate { since } && wall - since >= 5 { a.shared.update = .Idle; a.stale = true }
+}
+
+/// Asks for provider `i`'s quota if a request may go out.
+pub fn App.measure(mut a: App, i: u64, wall: i64, allowed: bool, forced: bool) {
+    if !a.shared.meters[i].due(wall, forced) { return }
+    a.shared.meters[i].start(wall)
+    a.todo.push(Job.Quota { provider: a.shared.meters[i].provider, home: a.paths.home.clone(), allowed })
+    a.stale = true
+}
+
+/// Looks for a newer release. A `quiet` look says nothing unless it finds one.
+pub fn App.start_check(mut a: App, quiet: bool) {
+    if a.shared.update is .Checking { .. } || a.shared.update is .Downloading { .. } || a.shared.update is .Preparing(_) { return }
+    a.shared.update = .Checking { quiet }
+    a.todo.push(Job.Check)
+    a.stale = true
+}
+
+pub fn App.updates_folder(a: App) -> str { "${a.paths.data}/updates" }
+
+/// Fetches the release that was found.
+pub fn App.start_update(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+    let .Found { release: r } = a.shared.update else { return }
+    let release = r.clone()
+    let .Some(bundle) = running_bundle() else {
+        a.shared.update = .Failed { why: "Only the installed app can update itself." }
+        a.stale = true
+        return
+    }
+    a.shared.update = .Downloading { release: release.clone(), got: 0 }
+    a.todo.push(Job.Fetch { release, folder: a.updates_folder(), bundle })
+    a.stale = true
+}
+
+/// Files away finished work.
+pub fn App.took(mut a: App, move d: Done) needs { std.sys.Clock, std.sys.Fs, Mac } {
+    let wall = std.sys.Clock.wall().ns / 1_000_000_000i64
+    match move d {
+        .Status { folder, found } => {
+            for i in 0..a.shared.folders.len() {
+                if a.shared.folders[i].path != folder { continue }
+                let was = a.shared.folders[i].clone()
+                a.shared.folders[i].busy = false
+                a.shared.folders[i].known = true
+                a.shared.folders[i].failed = found is .Err(_)
+                if found is .Ok(s) {
+                    let next = s.clone()
+                    if next is .Some(n) {
+                        let fresh = n.clone()
+                        if was.status is .Some(old) { fresh.keep_pull(old) }
+                        a.join_pull(mut fresh)
+                        next = .Some(fresh)
+                    }
+                    a.shared.folders[i].status = move next
+                }
+                if a.shared.folders[i].status != was.status || a.shared.folders[i].failed != was.failed || !was.known { a.stale = true }
+            }
+        }
+        .Pull { root, branch, looked } => {
+            a.quiet_until = looked.quiet_until
+            for i in 0..a.lookups.len() {
+                if a.lookups[i].root != root || a.lookups[i].branch != branch { continue }
+                a.lookups[i].busy = false
+                a.lookups[i].pull = .Some(looked.pull.clone())
+                a.lookups[i].next = std.sys.Clock.now() + looked.fresh * 1_000_000_000
+            }
+            for i in 0..a.shared.folders.len() {
+                if a.shared.folders[i].status is .Some(s) && s.root == root && s.branch == branch {
+                    let next = s.clone()
+                    next.set_pull(looked.pull)
+                    if next != s { a.shared.folders[i].status = .Some(next); a.stale = true }
+                }
+            }
+        }
+        .Picture { owner, data } => if data is .Some(d) && picture(d, 32) is .Some(rgba) { a.art.push(Art { name: "owner:$owner", px: 32, rgba }); a.stale = true }
+        .Quota { provider, found } => {
+            for i in 0..a.shared.meters.len() { if a.shared.meters[i].provider == provider { a.shared.meters[i].finish(found, wall) } }
+            a.stale = true
+        }
+        .Check { found } => {
+            let quiet = a.shared.update is .Checking { quiet } && quiet
+            match found {
+                .Ok(r) => {
+                    a.saved.last_check = wall
+                    a.shared.update = match r {
+                        .Some(release) => Update.Found { release }
+                        .None => if quiet { Update.Idle } else { Update.UpToDate { since: wall } }
+                    }
+                }
+                .Err(why) => a.shared.update = if quiet { Update.Idle } else { Update.Failed { why } }
+            }
+            a.stale = true
+        }
+        .Prepared(share) => if a.shared.update is .Downloading { .. } || a.shared.update is .Preparing(_) { a.shared.update = .Preparing(share); a.stale = true }
+        .Staged { version, found } => {
+            // Cancelled meanwhile: the message is dropped.
+            if a.shared.update is .Downloading { .. } || a.shared.update is .Preparing(_) {
+                a.shared.update = match found { .Ok(staged) => Update.Ready { staged, version }, .Err(why) => Update.Failed { why } }
+                a.swap_soon = a.shared.update is .Ready { .. }
+                a.stale = true
+            }
+        }
+        // The worktree panels take these.
+        .Picked { .. } | .Repo { .. } | .Repos { .. } | .TreeMade { .. } | .TreeDone { .. } | .Asked { .. } => {}
+    }
+}
+
+/// Puts what is known of the pull request into `s`, and starts looking when nothing is.
+fn App.join_pull(mut a: App, mut s: GitStatus) {
+    if s.pull == Pull.NotApplicable { return }
+    if a.online && !s.owner.is_empty() && !a.owners.contains(s.owner) {
+        a.owners.push(s.owner.clone())
+        a.todo.push(Job.Picture { owner: s.owner.clone() })
+    }
+    for l in a.lookups {
+        if l.root != s.root || l.branch != s.branch { continue }
+        if l.pull is .Some(p) { s.set_pull(p) }
+        return
+    }
+    if a.lookups.len() >= 200 { let _ = a.lookups.try_remove(0) }
+    a.lookups.push(Lookup { root: s.root.clone(), branch: s.branch.clone() })
+}
+
+/// Reads how far a download has come from the size of its file.
+pub fn App.watch_download(mut a: App) needs { std.sys.Fs } {
+    let .Downloading { release: r, got } = a.shared.update else { return }
+    let release = r.clone()
+    let size = try { std.sys.Fs.stat(part_path(a.updates_folder(), release))?.len } catch { std.sys.IoError { .. } => return }
+    if size != got { a.shared.update = .Downloading { release, got: size }; a.stale = true }
+}
+
+// Pictures
+
+const GIT_BRANCH: str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="INK" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v12M18 9c0 5-4 9-9 9"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></svg>"##
+const GIT_CONFLICT: str = "M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 5.5a.75.75 0 0 1 .75.75v3.378a2.251 2.251 0 1 1-1.5 0V7.25a.75.75 0 0 1 .75-.75Zm-2.03-5.273a.75.75 0 0 1 1.06 0l.97.97.97-.97a.748.748 0 0 1 1.265.332.75.75 0 0 1-.205.729l-.97.97.97.97a.751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018l-.97-.97-.97.97a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734l.97-.97-.97-.97a.75.75 0 0 1 0-1.06ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"
+const GIT_DRAFT: str = "M2 2a2 2 0 1 0 4 0 2 2 0 1 0-4 0Zm1.25 0a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0ZM2 14a2 2 0 1 0 4 0 2 2 0 1 0-4 0Zm1.25 0a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0ZM10 14a2 2 0 1 0 4 0 2 2 0 1 0-4 0Zm1.25 0a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0ZM3.25 4h1.5v8h-1.5ZM11 2a1 1 0 1 0 2 0 1 1 0 1 0-2 0ZM11 6a1 1 0 1 0 2 0 1 1 0 1 0-2 0ZM11 10a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z"
+const GIT_MERGE: str = "M5.45 5.154A4.25 4.25 0 0 0 9.25 7.5h1.378a2.251 2.251 0 1 1 0 1.5H9.25A5.734 5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5ZM5 3.25a.75.75 0 1 0 0 .005V3.25Z"
+const GIT_PULL: str = "M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"
+
+/// The name `Win.art` keeps a git symbol under.
+pub fn Mark.art(m: Mark, dark: bool) -> str { "$m:${if dark { "dark" } else { "light" }}" }
+
+/// The symbol's colour.
+pub fn Mark.ink(m: Mark, dark: bool) -> str {
+    match m {
+        .Branch => if dark { "#a8a8ad" } else { "#6e6e73" }
+        .Open => if dark { "#30d158" } else { "#34c759" }
+        .Draft => if dark { "#f2f2f7" } else { "#1c1c1e" }
+        .Merged => if dark { "#bf5af2" } else { "#af52de" }
+        .Conflict => if dark { "#ff453a" } else { "#ff3b30" }
+    }
+}
+
+fn Mark.svg(m: Mark, dark: bool) -> str {
+    let ink = m.ink(dark)
+    let path = match m {
+        .Branch => return GIT_BRANCH.replace("INK", ink)
+        .Open => GIT_PULL
+        .Draft => GIT_DRAFT
+        .Merged => GIT_MERGE
+        .Conflict => GIT_CONFLICT
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path fill=\"$ink\" fill-rule=\"evenodd\" d=\"$path\"/></svg>"
+}
+
+/// Loads the pictures that ship with the app. One that can't be drawn is replaced by a system symbol.
+pub fn App.load_art(mut a: App) needs { std.sys.Fs, Mac } {
+    for dark in [true, false] {
+        for m in [Mark.Branch, Mark.Open, Mark.Draft, Mark.Merged, Mark.Conflict] {
+            if picture(std.bytes.of_str(m.svg(dark)), 32) is .Some(rgba) { a.art.push(Art { name: m.art(dark), px: 32, rgba }) }
+        }
+    }
+    let folder = std.path.parent(a.paths.themes) catch { NotFound => "." }
+    for (name, file) in [("codex:dark", "codex-white.png"), ("codex:light", "codex-black.png"), ("claude", "claude-color.png")] {
+        let data = std.sys.Fs.read("$folder/quota/$file") catch { std.sys.IoError { .. } => continue }
+        if picture(data, 36) is .Some(rgba) { a.art.push(Art { name: name.clone(), px: 36, rgba }) }
+    }
+    let icon = std.sys.Fs.read("$folder/icon.png") catch { std.sys.IoError { .. } => return }
+    if picture(icon, 256) is .Some(rgba) { a.art.push(Art { name: "app", px: 256, rgba }) }
+}
+
+/// Uploads to window `li` the pictures it does not have yet.
+pub fn App.hang_art(mut a: App, li: u64) needs { ui.WindowHost } {
+    while a.lives[li].win.art.len() < a.art.len() {
+        let i = a.lives[li].win.art.len()
+        let id = a.lives[li].sh.upload_image(a.art[i].rgba.view_of(), a.art[i].px, a.art[i].px)
+        a.lives[li].win.art.push((a.art[i].name.clone(), id))
+    }
+}
+
+pub fn Win.picture(w: Win, name: str) -> Option<ui.ImageId> {
+    for (n, id) in w.art { if n == name { return .Some(id) } }
+    .None
+}

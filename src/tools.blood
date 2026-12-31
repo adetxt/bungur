@@ -1,0 +1,152 @@
+/// Running command line tools, and HTTPS requests through the system's curl. Everything here blocks, so
+/// only the workers in `work.blood` call it.
+namespace bungur
+
+const SECOND: u64 = 1_000_000_000
+
+/// What a tool did: its exit code (-1 when a signal ended it) and output.
+pub struct Ran { pub code: i32 = -1i32, pub out: str = "", pub err: str = "" }
+
+/// Runs `program`; `.None` when it does not start, runs out of time or writes more than `limit` bytes.
+pub fn run_tool(program: str, args: [str], cwd: str, seconds: u64, limit: u64) -> Option<Ran> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = seconds * SECOND
+    let r = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { .. } => return .None }
+    if r.truncated || r.timed_out { return .None }
+    let code = match r.status { .Code { code } => code.to_i32(), _ => -1i32 }
+    let out = std.text.from_utf8_slice(r.stdout) catch { std.Malformed { .. } => return .None }
+    .Some(Ran { code, out, err: std.text.from_utf8_lossy(r.stderr) })
+}
+
+/// The first folder of the usual places and `PATH` that holds a program called `name`.
+/// The environment variables that jobs use, read once at the start: workers may not read them.
+@derive(Eq, Show)
+pub struct Around { pub path: str = "", pub user: str = "", pub token: str = "", pub codex: str = "", pub claude: str = "" }
+
+pub fn look_around() -> Around needs { std.sys.Env } {
+    let token = std.sys.Env.var("GH_TOKEN") ?? ""
+    if token.is_empty() { token = std.sys.Env.var("GITHUB_TOKEN") ?? "" }
+    let claude = std.sys.Env.var("CLAUDE_SECURESTORAGE_CONFIG_DIR") ?? ""
+    if claude.is_empty() { claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "" }
+    Around { path: std.sys.Env.var("PATH") ?? "", user: std.sys.Env.var("USER") ?? "", token, codex: std.sys.Env.var("CODEX_HOME") ?? "", claude }
+}
+
+/// Finds a program in `path` and the usual folders.
+pub fn find_program(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = ["/opt/homebrew/bin", "/usr/local/bin"]
+    for d in path.split(":") { dirs.push(d.clone()) }
+    for d in dirs {
+        if !d.starts_with("/") { continue }
+        let path = std.path.join(d, name)
+        if exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// An HTTPS answer. `headers` has lower-case names, one `name: value` a line.
+pub struct Reply { pub status: u32 = 0, pub headers: str = "", pub body: Vec<u8> = [] }
+
+/// The value of a header, whose name is given in lower case.
+pub fn Reply.header(r: Reply, name: str) -> Option<str> {
+    for line in r.headers.lines() {
+        if line.len() > name.len() && line.starts_with(name) && line.byte(name.len()) == ':' { return .Some(line[name.len() + 1..line.len()].trim()) }
+    }
+    .None
+}
+
+pub struct Request {
+    pub url: str
+    pub headers: Vec<str> = []
+    pub seconds: u64 = 10
+    /// A longer answer counts as a failure.
+    pub limit: u64 = 1_048_576
+    pub redirects: bool = false
+}
+
+/// `text` inside curl's double quotes; `.None` when it holds a control character.
+fn curl_quoted(text: str) -> Option<str> {
+    for i in 0..text.len() { if text.byte(i) < 32u8 || text.byte(i) == 127u8 { return .None } }
+    .Some("\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+}
+
+/// The settings curl reads for `q`. They go through its input, because a token among a program's
+/// arguments can be read by every program on the Mac.
+pub fn curl_settings(q: Request) -> Option<str> {
+    if !q.url.starts_with("https://") { return .None }
+    let out = "silent\ninclude\nsuppress-connect-headers\nproto = \"=https\"\nproto-redir = \"=https\"\nmax-time = ${q.seconds}\nmax-filesize = ${q.limit}\n"
+    if q.redirects { out.push("location\nmax-redirs = 5\n") }
+    let .Some(url) = curl_quoted(q.url) else { return .None }
+    out.push("url = $url\n")
+    for h in q.headers {
+        let .Some(line) = curl_quoted(h) else { return .None }
+        out.push("header = $line\n")
+    }
+    .Some(out)
+}
+
+/// Where the blank line after the headers that start at `from` ends.
+fn headers_end(raw: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i + 3 < raw.len {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+
+/// Splits what curl printed into status, headers and body. Interim answers and followed redirects come first
+/// and are dropped.
+pub fn parse_reply(raw: [u8], redirects: bool) -> Option<Reply> {
+    let at: u64 = 0
+    loop {
+        let .Some(end) = headers_end(raw, at) else { return .None }
+        let text = std.text.from_utf8_slice(raw[at..end]) catch { std.Malformed { .. } => return .None }
+        let lines = text.lines()
+        if lines.is_empty() || !lines[0].starts_with("HTTP/") { return .None }
+        let words = lines[0].split(" ")
+        if words.len() < 2 { return .None }
+        let status = (std.num.parse_u64(words[1].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }).to_u32()
+        let more = status < 200u32 || (redirects && status >= 300u32 && status < 400u32 && headers_end(raw, end) is .Some(_) && raw.len > end + 5 && raw[end] == 'H' && raw[end + 1] == 'T')
+        at = end
+        if more { continue }
+        let headers = ""
+        for i in 1..lines.len() {
+            let colon = lines[i].find(":") catch { NotFound => continue }
+            let name = std.text.ascii_lower_str(lines[i][0..colon].clone())
+            let value = lines[i][colon + 1..lines[i].len()].trim()
+            headers.push("$name:$value\n")
+        }
+        return .Some(Reply { status, headers, body: raw[end..raw.len].to_vec() })
+    }
+}
+
+/// Fetches `q`; `.None` when nothing came back.
+pub fn fetch(q: Request) -> Option<Reply> needs { std.sys.Process } {
+    let .Some(settings) = curl_settings(q) else { return .None }
+    let cmd = std.sys.command("/usr/bin/curl")
+    // -q must come first; it keeps the user's own curl settings out.
+    cmd.args = ["-q", "-K", "-"]
+    cmd.timeout_ns = (q.seconds + 5) * SECOND
+    let raw = std.bytes.Bytes.new()
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false })?
+        if !converse(mut child, settings, q.limit + 65_536, mut raw) {
+            child.abort()
+            return .None
+        }
+        if (child.close_exit()?) != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    } catch { std.sys.IoError { .. } => return .None }
+    parse_reply(raw.view_of(), q.redirects)
+}
+
+/// Gives `child` its settings and reads its whole answer; false when it breaks off or passes `most` bytes.
+fn converse(mut child: std.sys.IoChild, settings: str, most: u64, mut raw: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    try {
+        child.write_all(std.bytes.of_str(settings))?
+        child.close_stdin()
+        while child.read_stdout_some(mut raw)? > 0 { if raw.len() > most { return false } }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

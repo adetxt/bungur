@@ -1,0 +1,150 @@
+/// What a pane does beyond the terminal package: colours of bold and faint text, finished
+/// commands and the short notes shown over it.
+namespace bungur
+
+const TITLE_SECONDS: u64 = 1_000_000_000
+
+/// Gives bold and faint text the colours the config asks for, in the picture that is about to be drawn.
+pub fn tint_rows(mut state: termview.PaneState, c: Config) {
+    for r in 0..state.snap.rows.len() {
+        for k in 0..state.snap.rows[r].runs.len() {
+            let s = state.snap.rows[r].runs[k].style
+            let now = s
+            let turned = s.has_attr(vt.ATTR_REVERSE)
+            if s.has_attr(vt.ATTR_BOLD) && !turned {
+                match c.bold {
+                    .Same => {}
+                    .Bright => if s.fg() is .Indexed(i) && i < 8u8 { now.fg = ui.tokens.PackedColor.indexed(i + 8u8) }
+                    .Fixed(v) => if !(s.fg() is .Default) { now.fg = ui.tokens.PackedColor.rgb(v.r, v.g, v.b) }
+                }
+            }
+            if s.has_attr(vt.ATTR_DIM) {
+                let (ink, ground) = (shown_color(state, now.fg(), state.theme.fg), shown_color(state, now.bg(), state.theme.bg))
+                // In inverse text the background colour is the one that letters have.
+                let mixed = if turned { mix(ink, ground, c.faint) } else { mix(ground, ink, c.faint) }
+                let packed = ui.tokens.PackedColor.rgb(mixed.r, mixed.g, mixed.b)
+                if turned { now.bg = packed } else { now.fg = packed }
+                now.attrs = now.attrs ^ vt.ATTR_DIM
+            }
+            if now != s { state.snap.rows[r].runs[k].style = now }
+        }
+    }
+}
+
+fn shown_color(state: termview.PaneState, c: vt.Color, base: vt.Rgb) -> vt.Rgb {
+    match c {
+        .Default => base
+        .Indexed(i) => state.snap_palette.get(.Palette(i))
+        .Rgb { r, g, b } => vt.Rgb { r, g, b }
+    }
+}
+
+/// `share` of `over` on top of `under`.
+pub fn mix(under: vt.Rgb, over: vt.Rgb, share: f32) -> vt.Rgb {
+    vt.Rgb { r: mix_part(under.r, over.r, share), g: mix_part(under.g, over.g, share), b: mix_part(under.b, over.b, share) }
+}
+
+fn mix_part(a: u8, b: u8, share: f32) -> u8 { std.f32.round(a.to_f32() + (b.to_f32() - a.to_f32()) * share).to_u8() }
+
+/// Links answer while Command (Super) is held alone.
+pub fn link_keys(mods: vt.KeyMods) -> bool { mods.super_key && !mods.shift && !mods.ctrl && !mods.alt }
+
+/// A `link` line of the config, ready to search with.
+pub struct LinkMatcher { pub find: regex.Matcher, pub run: str }
+
+/// Reads `regex:PATTERN[,action:open|ACTION]`; the action follows the last `,action:`.
+pub fn link_matcher(value: str) -> Option<LinkMatcher> {
+    if !value.starts_with("regex:") { return .None }
+    let rest = value[6..value.len()].clone()
+    let run = ""
+    let at: u64 = 0
+    let found: Option<u64> = .None
+    while true {
+        at = rest.find_from(",action:", at) catch { NotFound => break }
+        found = .Some(at)
+        at += 1
+    }
+    if found is .Some(i) {
+        run = rest[i + 8..rest.len()].trim()
+        rest = rest[0..i].clone()
+    }
+    if run == "open" { run = "" }
+    let find = regex.Matcher.compile(rest, regex.CompileOptions {}) catch { regex.Refused { .. } => return .None }
+    .Some(LinkMatcher { find: move find, run })
+}
+
+/// The cells from (and up to, not including) and the text of the match that covers `col`.
+pub fn LinkMatcher.at(m: LinkMatcher, cells: [str], col: u64) -> Option<(u64, u64, str)> {
+    let line = ""
+    let starts: Vec<u64> = []
+    for c in cells { starts.push(line.len()); line.push(c) }
+    starts.push(line.len())
+    let found = regex.find_all(m.find, line)
+    for k in 0..found.len() {
+        let s = found[k]
+        if s.hi <= s.lo { continue }
+        let from: Option<u64> = .None
+        let to: Option<u64> = .None
+        for i in 0..starts.len() {
+            if starts[i] == s.lo { from = .Some(i) }
+            if starts[i] == s.hi && to is .None { to = .Some(i) }
+        }
+        if from is .Some(x) && to is .Some(y) && x <= col && col < y { return .Some((x, y, line[s.lo..s.hi].trim())) }
+    }
+    .None
+}
+
+/// Follows the marks that shells leave around commands. Gives the exit code and length of one that just ended.
+pub fn Pane.follow_command(mut p: Pane, now: u64) -> Option<(Option<i32>, u64)> {
+    let n = p.state.term.prompt_marks_len()
+    if n == 0 { return .None }
+    let .Some(last) = p.state.term.prompt_mark_at(n - 1) else { return .None }
+    let running = match last.phase { .Output { exit_code } => exit_code is .None, _ => false }
+    p.at_prompt = !running
+    if running {
+        if p.ran_since == 0 { p.ran_since = now }
+        return .None
+    }
+    if p.ran_since == 0 { return .None }
+    let code: Option<i32> = .None
+    for back in 0..std.num.min(n, 4) {
+        if p.state.term.prompt_mark_at(n - 1 - back) is .Some(m) && m.phase is .Output { exit_code } { code = exit_code; break }
+    }
+    let took = now - std.num.min(p.ran_since, now)
+    p.ran_since = 0
+    .Some((code, took))
+}
+
+/// The title and text of the notice for a command that ended.
+pub fn finish_words(code: Option<i32>, took: u64) -> (str, str) {
+    let seconds = took / TITLE_SECONDS
+    let length = if seconds >= 60 { "${seconds / 60}m ${seconds % 60}s" } else { "${seconds}s" }
+    if code is .Some(c) && c != 0i32 { return ("Command Failed", "Exited with code $c after $length.") }
+    ("Command Succeeded", "Command took $length.")
+}
+
+/// What is written into a terminal whose program ended as soon as it had started.
+pub fn failure_note(command: str, took: u64, code: i32, cols: u64, below: bool) -> str {
+    let out = "\r\u{1b}[0m"
+    if below {
+        out.push("\n")
+        for _ in 0..cols { out.push("━") }
+        out.push("\r\n\n")
+    }
+    out.push("\u{1b}[91m\u{1b}[1mBungur failed to launch the requested command:\u{1b}[0m\r\n\r\n$command")
+    out.push("\u{1b}[0m\r\n\r\nRuntime: \u{1b}[31m${took / 1_000_000} ms\u{1b}[0m\r\nExit Code: \u{1b}[31m$code\u{1b}[0m")
+    out.push("\r\n\r\nPress any key to close the window.\u{1b}[?25l")
+    out
+}
+
+/// The arrow keys that take the shell's cursor to `col`, or nothing when the click is not on its line.
+pub fn arrows_to(p: Pane, col: u64, row: u64) -> str {
+    let out = ""
+    if !p.at_prompt || p.readonly || p.state.term.modes().screen == .Alternate { return out }
+    let .Visible { row: at_row, col: at_col, .. } = p.state.snap.cursor else { return out }
+    if row != at_row { return out }
+    let app = p.state.term.modes().app_cursor
+    let step = if col > at_col { if app { "\u{1b}OC" } else { "\u{1b}[C" } } else { if app { "\u{1b}OD" } else { "\u{1b}[D" } }
+    for _ in 0..if col > at_col { col - at_col } else { at_col - col } { out.push(step) }
+    out
+}

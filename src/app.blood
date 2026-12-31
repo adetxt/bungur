@@ -1,0 +1,717 @@
+/// The running app: windows, their shells, and carrying out actions.
+namespace bungur
+
+/// Which process group a terminal is running, to tell a waiting shell from a busy one.
+pub extern service Tty { fn tcgetpgrp(fd: i32) -> i32 = "tcgetpgrp" }
+
+/// Everything the running app reaches outside itself.
+pub layer Desk = { ui.WindowHost, pty.PtySys, std.os.Libc, Tty, Mac, Waker, Linux, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host }
+
+/// Host event kind that says a shell has written something.
+pub const EV_SHELL: u32 = 900u32
+const FACE: u8 = ui.FACE_USER
+const SCENE_NODES: u64 = 8192
+
+/// What the pressed mouse button is holding.
+@derive(Copy, Eq)
+pub enum Grab { None, Pane(u64), Divider(u64), Edge, Scene, Handle(u64) }
+
+/// What the pointer rests on, so that the tab card and the tooltips can wait a moment before they show.
+pub struct Hover {
+    /// The tab whose card is due, or 0, and the control whose words are due.
+    pub tab: u64 = 0
+    pub text: str = ""
+    pub since: u64 = 0
+    /// When the pointer left the card's tab.
+    pub left: u64 = 0
+    /// A key or click put the card away; it stays away until the pointer reaches something else.
+    pub spent: bool = false
+}
+
+/// A window on screen.
+pub struct Live {
+    pub win: Win
+    pub sh: ui.Window
+    pub scene: ui.Scene<Msg>
+    pub grab: Grab = .None
+    pub cursor: ui.PointerCursor = .Default
+    pub title: str = ""
+    pub ime: Option<ui.ImeCursor> = .None
+    pub dirty: bool = true
+    pub closed: bool = false
+    pub visible: bool = true
+    pub hover: Hover = Hover {}
+    /// The tab the tab bar was last scrolled to.
+    pub seen_tab: u64 = 0
+    /// Where the tab being dragged was picked up.
+    pub lifted: (f32, f32)
+    /// When the tabs last took a step in fading.
+    pub faded_at: u64 = 0
+    /// The last divider pressed and when, for a double click.
+    pub pressed: (u64, u64)
+    /// When a moving progress bar was last drawn.
+    pub spun_at: u64 = 0
+    /// The pointer is a cross.
+    pub cross: bool = false
+    /// When the quick terminal has finished sliding out, or 0.
+    pub hides_at: u64 = 0
+    /// The quick terminal has had the keys since it was shown.
+    pub had_keys: bool = false
+}
+
+pub struct Wake { pub pane: u64, pub fd: i32, pub wake: ui.FdWake, pub fired: bool = true, pub idle_group: i32 = 0i32, pub born: u64 }
+
+pub struct App {
+    pub paths: Paths
+    pub pack: str
+    pub cfg: Config
+    pub headless: bool = false
+    pub lives: Vec<Live> = []
+    pub wakes: Vec<Wake> = []
+    pub next: u64 = 1
+    pub saved: SavedState = SavedState {}
+    pub saved_text: str = ""
+    pub saved_at: u64 = 0
+    pub branches_at: u64 = 0
+    pub badge: u64 = 0
+    pub quit: bool = false
+    /// The size of a new window.
+    pub first_w: f32 = 1100.0
+    pub first_h: f32 = 720.0
+    /// Whether open windows are saved; off while only taking a picture.
+    pub keeps: bool = true
+    pub actions: Vec<termview.PaneAction> = []
+    /// What panes asked for: window number, pane, request.
+    pub asked: Vec<(u64, u64, termview.PaneAction)> = []
+    /// A shell has more to read, so the next turn must not wait.
+    pub hurry: bool = false
+    /// Input is waiting for a shell to take it.
+    pub unsent: bool = false
+    pub scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub shared: Shared = Shared {}
+    pub todo: Vec<Job> = []
+    /// The system-wide keys that the Linux desktop was asked for.
+    pub asked_keys: str = ""
+    /// Paths that the user picked, still to be used.
+    pub paths_in: Vec<(After, str)> = []
+    /// Whether the network and the keychain may be used.
+    pub online: bool = false
+    pub lookups: Vec<Lookup> = []
+    pub owners: Vec<str> = []
+    pub art: Vec<Art> = []
+    pub quiet_until: i64 = 0
+    /// When to see whether an update check is due; 0 means never.
+    pub checks_at: u64 = 0
+    /// When the folders of silent shells were last looked up, and whether any terminal has started.
+    pub looked_at: u64 = 0
+    pub started: bool = false
+    /// Windows must be given the shared state again.
+    pub stale: bool = true
+    /// An update is ready to be swapped in.
+    pub swap_soon: bool = false
+    /// The lines of the menu macOS shows, and the window it belongs to.
+    pub popup: Vec<Entry> = []
+    pub popup_in: u64 = 0
+    /// The system-wide keys that are registered.
+    pub hotkeys: Vec<u32> = []
+    pub polled_at: u64 = 0
+    /// Actions that clicked links ask for, done after the click.
+    pub run_later: Vec<str> = []
+    /// The modifier keys that are down.
+    pub held_mods: u32 = 0u32
+    /// The characters that another font than the text font draws.
+    pub faces: Vec<termview.FaceSpan> = []
+    /// The `link` lines of the config, ready to search with.
+    pub rules: Vec<LinkMatcher> = []
+    /// Keys held for a sequence, each with the text it typed.
+    pub keys: Matcher<Vec<ui.engine.HostEvent>> = Matcher {}
+    /// What was last given to macOS.
+    pub menu_text: str = ""
+    pub snap_text: str = ""
+    pub menus_at: u64 = 0
+    /// Clipboard answers remembered until the app quits.
+    /// What the clipboard holds for "Paste Selection".
+    pub picked: str = ""
+    pub secure_held: bool = false
+}
+
+fn App.read_rules(mut a: App) {
+    a.rules.clear()
+    for line in a.cfg.links { match move link_matcher(line) { .Some(m) => a.rules.push(move m), .None => {} } }
+}
+
+/// Loads what the chrome shows, and sets the first look for an update to ten seconds from now.
+pub fn App.prepare(mut a: App) needs { std.sys.Clock, std.sys.Fs, Mac, std.sys.Env } {
+    a.load_art()
+    a.shared.apps = folder_apps(a.paths.home)
+    a.read_rules()
+    if a.online { a.checks_at = std.sys.Clock.now() + 10_000_000_000 }
+}
+
+/// How a new terminal starts, where it differs from the config.
+pub struct Begin {
+    pub cwd: str = ""
+    pub command: str = ""
+    pub input: str = ""
+    pub env: Vec<(str, str)> = []
+    pub wait: bool = false
+    /// The text size; 0 means the usual one.
+    pub font: f32 = 0.0
+}
+
+fn App.id(mut a: App) -> u64 {
+    a.next += 1
+    a.next
+}
+
+// Windows
+
+fn theme_kind(c: Colors) -> termview.ThemeKind { if c.is_dark() { .Dark } else { .Light } }
+
+fn chrome_theme(c: Colors) -> ui.tokens.Theme { if c.is_dark() { .Dark } else { .Light } }
+
+/// Opens an empty window and gives its index.
+pub fn App.open_window(mut a: App, w: f32, h: f32, quick: bool) -> Option<u64> needs { ui.WindowHost, Mac, std.sys.Process } {
+    let mode: ui.SurfaceMode = if a.headless { .Headless {} } else if quick { .FloatingPanel { start_hidden: true, focus: .Activating } } else { .Standard { tabbed: true, min_w_pt: 360.0, min_h_pt: 200.0 } }
+    let sh = ui.Window.open(w, h, "Bungur", a.window_theme(), mode)
+    if !sh.is_open() { return .None }
+    if a.faces.is_empty() { a.faces = faces_of(a.cfg) }
+    bind_fonts(mut sh, a.cfg, a.paths.icon_font())
+    let scene = ui.Scene.open_in<Msg>(sh.host_handle(), SCENE_NODES, w, h)
+    // Splits, tabs and menus appear at once, as in a native terminal.
+    scene.prefer(.Reduced)
+    let win = Win { id: a.id(), w, h, chip: (0.0, 0.0), sidebar: a.saved.sidebar && a.cfg.title_style != .Tabs, bare: a.is_bare(), title_tabs: a.cfg.title_style == .Tabs, system_title: on_mac() && a.cfg.title_style == .Native, shared: a.shared.clone(), sidebar_w: std.num.clamp(a.saved.sidebar_width.to_f32(), SIDEBAR_MIN, SIDEBAR_MAX), colors: a.cfg.colors, quick }
+    a.lives.push(Live { win: move win, sh, scene: move scene, visible: !quick, pressed: (0, 0), lifted: (0.0, 0.0) })
+    let li = a.lives.len() - 1
+    a.lives[li].win.colors.split = a.cfg.split_line
+    if !a.headless {
+        Mac.tag(a.lives[li].win.id)
+        a.style_windows()
+    }
+    a.stale = true
+    .Some(li)
+}
+
+pub fn App.is_bare(a: App) -> bool { a.cfg.title_style == .Hidden || !a.cfg.decorated }
+
+fn App.window_theme(a: App) -> ui.tokens.Theme {
+    match a.cfg.window_look { .Light => .Light, .Dark => .Dark, _ => chrome_theme(a.cfg.colors) }
+}
+
+/// Gives every window the appearance, colour space and resize steps the config asks for.
+fn App.style_windows(mut a: App) needs { ui.WindowHost, Mac } {
+    if a.headless || a.lives.is_empty() { return }
+    let appearance: i32 = match a.cfg.window_look { .System => 0, .Light => 1, .Dark => 2, .Auto => if a.cfg.colors.is_dark() { 2 } else { 1 } }
+    let step = if a.cfg.step_resize { let m = cell_size(a.lives[0].sh, a.cfg, a.cfg.font_size); (m.cell_w.to_f64(), m.cell_h.to_f64()) } else { (0.0f64, 0.0f64) }
+    Mac.style(appearance, if a.cfg.display_p3 { 1i32 } else { 0i32 }, if a.is_bare() { 1i32 } else if a.cfg.title_style == .Native { 2i32 } else { 0i32 }, step.0, step.1)
+    Mac.blur(if a.cfg.blur && a.cfg.opacity < 1.0 { 1i32 } else { 0i32 })
+}
+
+/// Registers the four faces of the text font; one that is missing falls back to the regular.
+fn bind_fonts(mut sh: ui.Window, c: Config, icons: str) needs { ui.WindowHost, std.sys.Process } {
+    let name = c.font_family.clone()
+    if name.is_empty() || !sh.font(FACE, name, 0u8) { name = default_font(); let _ = sh.font(FACE, name, 0u8) }
+    let ps = name.replace(" ", "")
+    if c.font_bold.is_empty() || !sh.font(FACE + 1u8, c.font_bold, 0u8) { let _ = sh.font(FACE + 1u8, name, 3u8) }
+    if c.font_italic.is_empty() || !sh.font(FACE + 2u8, c.font_italic, 0u8) { if !sh.font(FACE + 2u8, "$ps-Italic", 0u8) { let _ = sh.font(FACE + 2u8, name, 0u8) } }
+    if c.font_bold_italic.is_empty() || !sh.font(FACE + 3u8, c.font_bold_italic, 0u8) { if !sh.font(FACE + 3u8, "$ps-BoldItalic", 0u8) { let _ = sh.font(FACE + 3u8, name, 3u8) } }
+    for i in 0..4 { let _ = sh.font_features(FACE + i.to_u8(), c.font_features) }
+    let _ = sh.font(ICON_FACE, icons, 0u8)
+    for i in 0..std.num.min(c.font_fallbacks.len(), 32) { let _ = sh.font(ICON_FACE + 1u8 + i.to_u8(), c.font_fallbacks[i], 0u8) }
+}
+
+/// The cell of the text font at `size`, on whole pixels of the screen so that text and boxes stay sharp.
+fn cell_size(sh: ui.Window, c: Config, size: f32) -> termview.CellMetrics needs { ui.WindowHost } {
+    let base = termview.CellMetrics.default_mono()
+    let wide = sh.measure_text("MMMMMMMMMM", size, FACE, "")
+    let px = sh.pixel_size()
+    let m = termview.CellMetrics { pad_x: c.pad_x.from, pad_y: c.pad_y.from, pad_right: .Some(c.pad_x.to), pad_bottom: .Some(c.pad_y.to), scale_factor: if px.w > 0u32 { 2.0 } else { 1.0 }, ..base }
+    if sh.window_display() is .Some(d) && d.scale >= 1.0 { m.scale_factor = d.scale }
+    let dot = 1.0 / m.scale_factor
+    if std.f32.is_finite(wide) && wide >= 20.0 {
+        m.cell_w = std.num.max(std.f32.round(c.cell_width.apply(wide / 10.0) / dot) * dot, 2.0)
+        m.drift = m.cell_w - wide / 10.0
+        // Too little to see even at the end of a long line.
+        if std.f32.abs(m.drift) < 0.001 { m.drift = 0.0 }
+    }
+    if sh.font_metrics(size, FACE) is .Some(f) && f.valid() {
+        m.cell_h = std.num.max(std.f32.ceil(c.cell_height.apply(f.ascent + f.descent) / dot - 0.001) * dot, 6.0)
+        m.ascent = f.ascent
+        m.descent = f.descent
+        m.lines = .Some(line_places(c.lines, m, f.cap_height * 0.75, size, dot))
+    }
+    m
+}
+
+/// Where underlines, strikes and cursors go in a cell of `m`. `dot` is one pixel of the screen.
+pub fn line_places(adjust: LineAdjust, m: termview.CellMetrics, x_height: f32, size: f32, dot: f32) -> termview.LineMetrics {
+    let baseline = (m.cell_h + m.ascent - m.descent) / 2.0
+    let stroke = std.num.max(on_dots(size / 14.0, dot), dot)
+    let below = on_dots(adjust.baseline.apply(m.cell_h - baseline), dot)
+    termview.LineMetrics {
+        text_dy: if adjust.baseline == (Adjust {}) { 0.0 } else { m.cell_h - below - baseline }
+        underline_y: std.num.max(std.num.min(on_dots(adjust.underline_at.apply(std.num.min(on_dots(baseline + m.descent * 0.45, dot), m.cell_h - stroke)), dot), m.cell_h - dot), 0.0)
+        underline_t: std.num.max(on_dots(adjust.underline.apply(stroke), dot), dot)
+        strike_y: on_dots(adjust.strike_at.apply(on_dots(baseline - x_height / 2.0, dot)), dot)
+        strike_t: std.num.max(on_dots(adjust.strike.apply(stroke), dot), dot)
+        overline_y: on_dots(adjust.overline_at.apply(0.0), dot)
+        overline_t: std.num.max(on_dots(adjust.overline.apply(stroke), dot), dot)
+        cursor_t: std.num.max(on_dots(adjust.cursor.apply(stroke), dot), dot)
+        cursor_h: std.num.max(on_dots(adjust.cursor_height.apply(m.cell_h), dot), dot)
+    }
+}
+
+fn on_dots(v: f32, dot: f32) -> f32 { std.f32.round(v / dot) * dot }
+
+/// `m` with the padding of the settings and, when asked for, what is left beside whole cells shared between both sides.
+pub fn padded(c: Config, m: termview.CellMetrics, w: f32, h: f32) -> termview.CellMetrics {
+    let out = termview.CellMetrics { pad_x: c.pad_x.from, pad_y: c.pad_y.from, pad_right: .Some(c.pad_x.to), pad_bottom: .Some(c.pad_y.to), ..m }
+    if !c.pad_balance { return out }
+    let g = out.grid_for(w, h)
+    let x = half_spare(w - c.pad_x.from - c.pad_x.to - g.cols.to_f32() * m.cell_w, m.scale_factor)
+    let y = half_spare(h - c.pad_y.from - c.pad_y.to - g.rows.to_f32() * m.cell_h, m.scale_factor)
+    termview.CellMetrics { pad_x: c.pad_x.from + x, pad_y: c.pad_y.from + y, pad_right: .Some(c.pad_x.to + x), pad_bottom: .Some(c.pad_y.to + y), ..out }
+}
+
+fn half_spare(room: f32, scale: f32) -> f32 { std.num.max(std.f32.floor(room / 2.0 * scale - 0.01) / scale, 0.0) }
+
+/// Applies colours, font and preferences to a pane.
+fn dress(mut p: Pane, c: Config, faces: Vec<termview.FaceSpan>, m: termview.CellMetrics) {
+    p.state.other_faces = faces.clone()
+    let base = termview.Theme.for_kind(theme_kind(c.colors))
+    p.state.high_colors = c.palette.clone()
+    p.state.set_custom_theme(termview.Theme {
+        fg: c.colors.fg, bg: c.colors.bg, ansi: c.colors.ansi
+        cursor: c.colors.cursor ?? c.colors.fg, cursor_from_text: c.colors.cursor is .None
+        cursor_text: c.colors.cursor_text ?? c.colors.bg, cursor_text_fixed: c.colors.cursor_text is .Some(_)
+        selection_bg: c.colors.selection ?? c.colors.fg, selection_from_cell: c.colors.selection is .None, selection_fg: c.colors.selection_text, selection_alpha: 1.0
+        match_bg: hex(0xffe082), active_match_bg: hex(0xf2a57e), ..base
+    }, theme_kind(c.colors))
+    p.state.mono_face = FACE
+    p.state.bold_face = FACE + 1u8
+    p.state.italic_face = FACE + 2u8
+    p.state.bold_italic_face = FACE + 3u8
+    p.state.set_metrics(m, p.font_pt)
+    // Elsewhere Alt always makes chords.
+    p.state.set_option_as_alt(if on_mac() { c.option_as_alt } else { .Both })
+    p.state.copy_on_select = c.copy_on_select != .Never
+    p.state.cursor_blink_enabled = true
+    // A program that chose another cursor keeps it.
+    let modes = p.state.term.modes()
+    let own = p.state.term.cursor().shape != modes.base_shape || modes.cursor_blink != modes.base_blink
+    p.state.term.set_base_cursor(match c.cursor_shape { .Block => vt.CursorShape.Block, .Underline => .Underline, .Bar => .Bar }, c.cursor_blink, !own)
+    p.state.cursor_alpha = c.cursor_opacity
+    p.state.hollow_block = c.cursor_hollow
+    p.state.show_scrollbar = c.scrollbar
+    p.state.show_marks = false
+    p.state.bg_alpha = c.opacity
+    p.state.min_contrast = c.min_contrast
+}
+
+/// Starts a shell in a new pane of window `li`.
+pub fn App.new_pane(mut a: App, mut conns: Conns, li: u64, begin: Begin) -> u64 needs { Desk } {
+    let id = a.id()
+    let size = if begin.font > 0.0 { begin.font } else { a.cfg.font_size }
+    let m = cell_size(a.lives[li].sh, a.cfg, size)
+    let area = a.lives[li].win.content()
+    let grid = m.grid_for(area.w, area.h)
+    let folder = begin.cwd.clone()
+    if folder.is_empty() || !exists(folder) { folder = start_folder(a.cfg.working_directory, a.paths.home, std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "/" }) }
+    if !exists(folder) { folder = a.paths.home.clone() }
+    let state = termview.PaneState.with_history(grid.rows, grid.cols, theme_kind(a.cfg.colors), a.cfg.scrollback, termview.HostPlatform.current())
+    let pane = Pane { id, state: move state, cwd: folder.clone(), font_pt: size, wait: begin.wait || a.cfg.wait_after, pointer: (0.0, 0.0) }
+    dress(mut pane, a.cfg, a.faces, m)
+    pane.state.term.sink.identity = "bungur $VERSION"
+    let now = std.sys.Clock.now()
+    if a.cfg.old_widths { pane.state.feed_deferred(std.bytes.of_str("\u{1b}[?2027l"), now, mut a.actions) }
+    a.actions.clear()
+    // `initial-command` is for the first terminal of all.
+    let command = if !begin.command.trim().is_empty() { begin.command.clone() } else if a.started || a.cfg.initial_command.is_empty() { a.cfg.command.clone() } else { a.cfg.initial_command.clone() }
+    a.started = true
+    pane.command = shown_command(command)
+    let (said, runs) = a.start_program(mut conns, id, command, folder, grid, begin.env)
+    if !said.is_empty() { pane.state.feed_deferred(std.bytes.of_str(said), now, mut a.actions) }
+    if !runs { pane.ended = true } else {
+        let fd = conns.fd(id)
+        if a.lives[li].sh.watch_fd(fd, EV_SHELL) is .Some(wake) { a.wakes.push(Wake { pane: id, fd, wake: move wake, born: now }) }
+        let typed = std.bytes.Bytes.from_vec(first_input(a.cfg.typed_first))
+        typed.push_str(begin.input)
+        if !typed.is_empty() { let _ = conns.send(id, typed.view_of()) }
+    }
+    a.lives[li].win.panes.push(move pane)
+    a.lives[li].dirty = true
+    id
+}
+
+/// How a tab, split or window made from window `li` starts: in the same folder, with the same text size.
+fn App.here(mut a: App, li: u64, dir: bool, font: bool) -> Begin needs { Mac, Tty, std.sys.Fs } {
+    if dir { a.look_folders() }
+    let out = Begin {}
+    if a.lives[li].win.pane_index(a.lives[li].win.focused()) is .Some(p) {
+        if dir { out.cwd = a.lives[li].win.panes[p].cwd.clone() }
+        if font { out.font = a.lives[li].win.panes[p].font_pt }
+    }
+    out
+}
+
+/// The window in front, for the size and place of the next one.
+fn App.front_window(a: App) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..a.lives.len() {
+        if a.lives[i].closed || a.lives[i].win.quick || !a.lives[i].visible { continue }
+        if a.lives[i].win.active { return .Some(i) }
+        found = .Some(i)
+    }
+    found
+}
+
+/// Puts window `to` a little below and to the right of window `from`.
+fn App.cascade(mut a: App, from: u64, to: u64) needs { Mac } {
+    if a.headless { return }
+    let area: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    if Mac.frame(a.lives[from].win.id, mut area, 0i32) != 1i32 { return }
+    let next: Vec<f64> = [area[0] + 24.0, area[1] + 24.0, 0.0, 0.0]
+    let _ = Mac.frame(a.lives[to].win.id, mut next, 1i32)
+}
+
+pub fn App.new_tab(mut a: App, mut conns: Conns, li: u64, begin: Begin) needs { Desk } {
+    let pane = a.new_pane(mut conns, li, begin)
+    let id = a.id()
+    a.lives[li].win.tabs.add(id, pane, a.cfg.new_tab_at_end)
+    a.refocus(li)
+}
+
+/// Resizes a window. The system reports only the user's own resizing, so the contents are told here.
+fn App.size_window(mut a: App, li: u64, w: f32, h: f32) needs { ui.WindowHost } {
+    let (pw, ph) = (std.f32.ceil(w), std.f32.ceil(h))
+    a.lives[li].sh.set_logical_size(pw.to_u32(), ph.to_u32())
+    a.lives[li].win.w = pw
+    a.lives[li].win.h = ph
+    a.lives[li].route(ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: (pw * 16.0).to_i32(), b: (ph * 16.0).to_i32(), t_ns: 0u64 })
+}
+
+/// The size of a new window: the one chosen as the default, the configured columns and rows, or the usual one.
+fn App.usual_size(a: App, li: u64) -> (f32, f32) needs { ui.WindowHost } {
+    if a.saved.first_w >= 200.0 && a.saved.first_h >= 150.0 { return (a.saved.first_w.to_f32(), a.saved.first_h.to_f32()) }
+    if a.cfg.columns == 0 || a.cfg.rows == 0 { return (a.first_w, a.first_h) }
+    let m = cell_size(a.lives[li].sh, a.cfg, a.cfg.font_size)
+    let c = a.lives[li].win.content()
+    let w = std.num.clamp(a.cfg.columns.to_f32() * m.cell_w + m.pad_x + m.right() + c.x, 360.0, 6000.0)
+    let h = std.num.clamp(a.cfg.rows.to_f32() * m.cell_h + m.pad_y + m.bottom() + c.y, 200.0, 4000.0)
+    (std.f32.ceil(w), std.f32.ceil(h))
+}
+
+/// Opens a window with one tab and gives its index.
+pub fn App.new_window(mut a: App, mut conns: Conns, begin: Begin) -> Option<u64> needs { Desk } {
+    let from = a.front_window()
+    let (fw, fh) = if from is .Some(f) { (a.lives[f].win.w, a.lives[f].win.h) } else { (a.first_w, a.first_h) }
+    let li = match a.open_window(fw, fh, false) {
+        .Some(i) => i
+        .None => { std.sys.Stdio.eprintln("bungur: could not open a window"); return .None }
+    }
+    if from is .Some(f) { a.cascade(f, li) } else {
+        let (w, h) = a.usual_size(li)
+        if w != fw || h != fh { a.size_window(li, w, h) }
+    }
+    a.new_tab(mut conns, li, begin)
+    if !a.headless {
+        if a.cfg.fullscreen && a.cfg.own_fullscreen { let _ = ui.WindowHost.toggle_fullscreen(a.lives[li].sh.host_handle()) } else if a.cfg.maximize { let _ = mac_do("zoom") }
+    }
+    .Some(li)
+}
+
+/// Reopens a saved window with fresh shells in the saved folders.
+pub fn App.restore(mut a: App, mut conns: Conns, w: SavedWindow) needs { Desk } {
+    let .Some(li) = a.open_window(w.w.to_f32(), w.h.to_f32(), false) else { return }
+    if w.placed && !a.headless {
+        let area: Vec<f64> = [w.x, w.y, 0.0, 0.0]
+        let _ = Mac.frame(a.lives[li].win.id, mut area, 1i32)
+    }
+    for g in w.groups { a.lives[li].win.tabs.groups.push(Group { id: g.id + 1_000_000, name: g.name.clone(), color: tab_color(g.color), collapsed: g.collapsed }) }
+    for t in w.tabs {
+        // Panes are opened after the tree is known to be sound, so a damaged tab starts no shells.
+        let folders: Vec<str> = []
+        let from = a.next + 1
+        let made = load_splits(t.nodes, { d => folders.push(d.clone()); from + folders.len() - 1 })
+        let .Some(splits) = move made else { continue }
+        let ids: Vec<u64> = []
+        for f in folders { ids.push(a.new_pane(mut conns, li, Begin { cwd: f.clone() })) }
+        // new_pane takes ids one at a time from the same counter, so they match the ones handed out above.
+        let order = splits.panes()
+        let tab = Tab { id: a.id(), focus: order[std.num.min(t.focus, order.len() - 1)], splits: move splits, title: t.title.clone(), color: tab_color(t.color), group: if t.group == 0 { 0 } else { t.group + 1_000_000 } }
+        a.lives[li].win.tabs.items.push(move tab)
+    }
+    if a.lives[li].win.tabs.items.is_empty() { a.new_tab(mut conns, li, Begin {}) }
+    let last = a.lives[li].win.tabs.items.len() - 1
+    a.lives[li].win.tabs.selected = std.num.min(w.selected, last)
+    a.lives[li].win.tabs.prune()
+    a.refocus(li)
+}
+
+/// This window in the form it is saved in.
+pub fn save_window(w: Win) -> SavedWindow {
+    let out = SavedWindow { title: w.title(), w: w.w.to_f64(), h: w.h.to_f64(), selected: w.tabs.selected }
+    if w.at is .Some((x, y)) { out.placed = true; out.x = x; out.y = y }
+    for g in w.tabs.groups { out.groups.push(SavedGroup { id: g.id % 1_000_000, name: g.name.clone(), color: g.color.name(), collapsed: g.collapsed }) }
+    for t in w.tabs.items {
+        let order = t.splits.panes()
+        let focus: u64 = 0
+        for i in 0..order.len() { if order[i] == t.focus { focus = i } }
+        let nodes = save_splits(t.splits, { p => if w.pane_index(p) is .Some(i) { w.panes[i].cwd.clone() } else { "" } })
+        out.tabs.push(SavedTab { title: t.title.clone(), color: t.color.name(), group: t.group % 1_000_000, focus, nodes })
+    }
+    out
+}
+
+fn state_path(p: Paths) -> str { "${p.data}/state.json" }
+
+/// Loads the saved windows. A file that can't be read is kept under another name, not overwritten.
+pub fn App.load_state(mut a: App) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = state_path(a.paths)
+    let .Some(text) = read_file(path) else { return }
+    match decode_state(text) {
+        .Some(s) => a.saved = move s
+        .None => try { std.sys.Fs.rename(path, "$path.unreadable")? } catch { std.sys.IoError { .. } => {
+            a.keeps = false
+            std.sys.Stdio.eprintln("bungur: $path can't be read or set aside, so windows will not be saved")
+        } }
+    }
+}
+
+/// Writes the open windows out when they differ from what is on disk.
+pub fn App.save(mut a: App) needs { std.sys.Fs } {
+    if !a.keeps { return }
+    a.saved.windows.clear()
+    if a.cfg.save_windows { for l in a.lives { if !l.closed && !l.win.quick && !l.win.tabs.items.is_empty() { a.saved.windows.push(save_window(l.win)) } } }
+    let text = std.json.encode(a.saved)
+    if text == a.saved_text { return }
+    if write_file(state_path(a.paths), text) { a.saved_text = text }
+}
+
+// Focus
+
+/// Tells panes which of them has the keys, and clears the bell of the one that does.
+pub fn App.refocus(mut a: App, li: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let focus = a.lives[li].win.focused()
+    let many = !a.lives[li].win.tabs.items.is_empty() && a.lives[li].win.tabs.items[a.lives[li].win.tabs.selected].splits.panes().len() > 1
+    let active = a.lives[li].win.active
+    // Looking at a tab clears the bells of all its terminals.
+    if active && !a.lives[li].win.tabs.items.is_empty() {
+        let t = a.lives[li].win.tabs.selected
+        for i in 0..a.lives[li].win.panes.len() { if a.lives[li].win.tabs.items[t].splits.contains(a.lives[li].win.panes[i].id) { a.lives[li].win.panes[i].bell = false } }
+    }
+    for i in 0..a.lives[li].win.panes.len() {
+        let has = active && a.lives[li].win.panes[i].id == focus
+        let dim: f32 = if a.cfg.veil is .None && many && a.lives[li].win.panes[i].id != focus { a.cfg.dim_unfocused } else { 0.0 }
+        if a.lives[li].win.panes[i].state.dim_alpha != dim { a.lives[li].win.panes[i].state.dim_alpha = dim }
+        if a.lives[li].win.panes[i].state.focused != has {
+            a.lives[li].win.panes[i].state.handle_input(.Focus(has), now, mut a.actions)
+            a.owner(li, a.lives[li].win.panes[i].id)
+        }
+    }
+    a.lives[li].dirty = true
+}
+
+pub fn App.focus_pane(mut a: App, li: u64, id: u64) needs { std.sys.Clock } {
+    if a.lives[li].win.focused() == id { return }
+    if a.lives[li].win.tabs.tab_of_pane(id) is .Some(t) {
+        a.lives[li].win.tabs.select(t)
+        a.lives[li].win.tabs.items[t].focus = id
+        a.refocus(li)
+    }
+}
+
+// Closing
+
+/// Whether something other than the shell's own prompt is running in `pane`.
+fn App.busy(a: App, pane: u64) -> bool needs { Tty } {
+    if a.cfg.confirm_close == .Never { return false }
+    for w in a.wakes {
+        if w.pane != pane { continue }
+        if a.cfg.confirm_close == .Always { return true }
+        let group = Tty.tcgetpgrp(w.fd)
+        return group > 0i32 && w.idle_group > 0i32 && group != w.idle_group
+    }
+    false
+}
+
+fn App.busy_tab(a: App, li: u64, tab: u64) -> bool needs { Tty } {
+    for p in a.lives[li].win.tabs.items[tab].splits.panes() { if a.busy(p) { return true } }
+    false
+}
+
+fn App.busy_window(a: App, li: u64) -> bool needs { Tty } {
+    for p in a.lives[li].win.panes { if a.busy(p.id) { return true } }
+    false
+}
+
+/// Ends `pane`'s shell and forgets the pane; the tab tree is the caller's job.
+fn App.drop_pane(mut a: App, mut conns: Conns, li: u64, pane: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc, Tty } {
+    let i: u64 = 0
+    while i < a.wakes.len() {
+        if a.wakes[i].pane == pane {
+            a.wakes[i].wake.close()
+            let _ = a.wakes.try_remove(i)
+        } else { i += 1 }
+    }
+    let _ = conns.close_one(pane)
+    if a.lives[li].win.pane_index(pane) is .Some(p) {
+        a.lives[li].win.panes[p].state.release_gpu_media(mut a.lives[li].sh)
+        let _ = a.lives[li].win.panes.try_remove(p)
+    }
+    if a.lives[li].grab == .Pane(pane) { a.lives[li].grab = .None }
+}
+
+pub fn App.close_pane(mut a: App, mut conns: Conns, li: u64, pane: u64) needs { Desk } {
+    let .Some(t) = a.lives[li].win.tabs.tab_of_pane(pane) else { return }
+    let all = a.lives[li].win.tabs.items[t].splits.panes()
+    if all.len() < 2 {
+        let id = a.lives[li].win.tabs.items[t].id
+        a.close_tab(mut conns, li, id)
+        return
+    }
+    let _ = a.lives[li].win.tabs.items[t].splits.remove(pane)
+    // A zoomed pane stays zoomed when another one closes.
+    if a.lives[li].win.tabs.items[t].focus == pane { a.lives[li].win.tabs.items[t].zoomed = false }
+    if a.lives[li].win.tabs.items[t].focus == pane {
+        let at: u64 = 0
+        for i in 0..all.len() { if all[i] == pane { at = i } }
+        a.lives[li].win.tabs.items[t].focus = if at > 0 { all[at - 1] } else { all[1] }
+    }
+    a.drop_pane(mut conns, li, pane)
+    a.refocus(li)
+}
+
+pub fn App.close_tab(mut a: App, mut conns: Conns, li: u64, tab: u64) needs { Desk } {
+    let .Some(t) = a.lives[li].win.tabs.index_of(tab) else { return }
+    if a.lives[li].win.tabs.items.len() == 1 {
+        a.close_window(mut conns, li)
+        return
+    }
+    let panes = a.lives[li].win.tabs.items[t].splits.panes()
+    let _ = a.lives[li].win.tabs.close(tab)
+    for p in panes { a.drop_pane(mut conns, li, p) }
+    a.refocus(li)
+}
+
+pub fn App.close_window(mut a: App, mut conns: Conns, li: u64) needs { Desk } {
+    if a.lives[li].closed { return }
+    if a.lives[li].win.quick {
+        a.show_quick(li, false)
+    } else {
+        a.note_places()
+        a.lives[li].closed = true
+        let w = save_window(a.lives[li].win)
+        w.closed_at = std.sys.Clock.wall().ns / 1_000_000_000i64
+        if !w.tabs.is_empty() { remember_closed(mut a.saved, move w) }
+    }
+    let ids: Vec<u64> = []
+    for p in a.lives[li].win.panes { ids.push(p.id) }
+    a.lives[li].win.tabs = Tabs {}
+    for id in ids { a.drop_pane(mut conns, li, id) }
+}
+
+// Quick terminal
+
+pub fn App.show_quick(mut a: App, li: u64, show: bool) needs { ui.WindowHost, Mac, std.sys.Clock } {
+    if a.lives[li].visible == show && !show { return }
+    let slides = on_mac() && !a.headless
+    if slides && show && !a.lives[li].visible { Mac.note_front() }
+    a.lives[li].visible = show
+    a.lives[li].had_keys = false
+    a.lives[li].hides_at = 0
+    a.lives[li].dirty = true
+    if slides && !show {
+        a.lives[li].hides_at = std.sys.Clock.now() + (a.cfg.quick.seconds * 1000.0).to_u64() * 1_000_000
+    } else if show || slides || a.lives[li].sh.launch_prev_pid() <= 0i32 { a.lives[li].sh.set_visible(show) } else { let _ = a.lives[li].sh.hide_to_app(a.lives[li].sh.launch_prev_pid()) }
+    if slides { Mac.slide(a.lives[li].win.id, a.cfg.quick.edge.code(), a.cfg.quick.seconds.to_f64(), if show { 1i32 } else { 0i32 }) }
+}
+
+fn Edge.code(e: Edge) -> i32 { match e { .Top => 0i32, .Bottom => 1i32, .Left => 2i32, .Right => 3i32, .Center => 4i32 } }
+
+/// The quick terminal's place on a screen area: x, y, width, height.
+pub fn QuickStyle.place(q: QuickStyle, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    // The first size runs away from the edge it hangs on, the second along it.
+    let beside = q.edge == .Left || q.edge == .Right
+    let tall = q.edge == .Center && h > w
+    let (deep, wide): (f32, f32) = if beside { (w, h) } else if q.edge == .Center && !tall { (w, h) } else { (h, w) }
+    let first = std.num.clamp(if q.along is .Some(v) { v.of(deep) } else if q.edge == .Center { 800.0 } else { 400.0 }, 100.0, deep)
+    let second = std.num.clamp(if q.across is .Some(v) { v.of(wide) } else if q.edge == .Center { 400.0 } else { wide }, 100.0, wide)
+    let (pw, ph): (f32, f32) = if beside || (q.edge == .Center && !tall) { (first, second) } else { (second, first) }
+    let left = x + (w - pw) / 2.0
+    let top = y + (h - ph) / 2.0
+    match q.edge {
+        .Top => (left, y, pw, ph)
+        .Bottom => (left, y + h - ph, pw, ph)
+        .Left => (x, top, pw, ph)
+        .Right => (x + w - pw, top, pw, ph)
+        .Center => (left, top, pw, ph)
+    }
+}
+
+fn Length.of(l: Length, whole_size: f32) -> f32 { if l.percent { whole_size * l.value / 100.0 } else { l.value } }
+
+/// Shows or hides the drop-down terminal, making it the first time.
+pub fn App.toggle_quick(mut a: App, mut conns: Conns) needs { Desk } {
+    let found: Option<u64> = .None
+    for i in 0..a.lives.len() { if a.lives[i].win.quick && !a.lives[i].closed { found = .Some(i) } }
+    let li = match found { .Some(i) => i, .None => a.open_window(900.0, 400.0, true) ?? return }
+    if a.lives[li].visible && !found.is_none() { return a.show_quick(li, false) }
+    if a.lives[li].win.tabs.items.is_empty() { a.new_tab(mut conns, li, Begin {}) }
+    let box: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    if !a.headless && Mac.area(match a.cfg.quick.screen { .Main => 0i32, .Mouse => 1i32, .MenuBar => 2i32 }, mut box) == 1i32 {
+        let (x, y, w, h) = a.cfg.quick.place(box[0].to_f32(), box[1].to_f32(), box[2].to_f32(), box[3].to_f32())
+        a.size_window(li, w, h)
+        let to: Vec<f64> = [x.to_f64(), y.to_f64(), 0.0, 0.0]
+        let _ = Mac.frame(a.lives[li].win.id, mut to, 1i32)
+    } else if a.lives[li].sh.display_at_pointer() is .Some(d) {
+        let area = d.visible.to_array()
+        let (x, y, w, h) = a.cfg.quick.place(area[0], area[1], area[2], area[3])
+        a.size_window(li, w, h)
+        let _ = a.lives[li].sh.set_panel_origin(x, y)
+    }
+    if !a.headless && a.cfg.quick.remain { Mac.remain(a.lives[li].win.id) }
+    a.show_quick(li, true)
+}
+
+/// Notes where each window is on the screen, for the next start.
+pub fn App.note_places(mut a: App) needs { Mac } {
+    if a.headless { return }
+    for li in 0..a.lives.len() {
+        let area: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+        if !a.lives[li].closed && !a.lives[li].win.quick && Mac.frame(a.lives[li].win.id, mut area, 0i32) == 1i32 { a.lives[li].win.at = .Some((area[0], area[1])) }
+    }
+}
+
+/// Reads the config again and applies it to every window.
+pub fn App.reload(mut a: App) needs { ui.WindowHost, std.sys.Fs, Mac, Linux, std.sys.Process, std.sys.Stdio } {
+    let old = a.cfg.font_size
+    a.cfg = load_config(a.paths, a.pack)
+    a.faces = faces_of(a.cfg)
+    a.keys.reset()
+    a.read_rules()
+    a.menus_at = 0
+    a.stale = true
+    for li in 0..a.lives.len() {
+        if a.lives[li].closed { continue }
+        bind_fonts(mut a.lives[li].sh, a.cfg, a.paths.icon_font())
+        let _ = a.lives[li].sh.set_theme(a.window_theme())
+        a.lives[li].win.colors = a.cfg.colors
+        a.lives[li].win.colors.split = a.cfg.split_line
+        a.lives[li].win.veil = a.cfg.veil
+        a.lives[li].win.bare = a.is_bare()
+        a.lives[li].win.title_tabs = a.cfg.title_style == .Tabs
+        a.lives[li].win.system_title = on_mac() && a.cfg.title_style == .Native
+        a.lives[li].win.sidebar = a.saved.sidebar && a.cfg.title_style != .Tabs
+        for p in 0..a.lives[li].win.panes.len() {
+            if a.lives[li].win.panes[p].font_pt == old { a.lives[li].win.panes[p].font_pt = a.cfg.font_size }
+            let m = cell_size(a.lives[li].sh, a.cfg, a.lives[li].win.panes[p].font_pt)
+            dress(mut a.lives[li].win.panes[p], a.cfg, a.faces, m)
+            if a.lives[li].win.panes[p].fitted.w != 0.0 { a.lives[li].win.panes[p].fitted = ui.Size { w: -1.0, h: -1.0 } }
+        }
+        a.lives[li].dirty = true
+    }
+    a.style_windows()
+    if !a.headless { a.bind_hotkey() }
+}

@@ -1,0 +1,256 @@
+/// The git state of a checkout and the pull request of its branch.
+namespace bungur
+
+@derive(Copy, Eq, Show)
+pub enum PullState { Open, Draft, Merged, Closed, Conflict }
+
+pub fn PullState.label(s: PullState) -> str {
+    match s { .Open => "Open", .Draft => "Draft", .Merged => "Merged", .Closed => "Closed", .Conflict => "Conflict" }
+}
+
+@derive(Eq, Show)
+pub enum Pull { Loading, NotApplicable, Missing, Unavailable, Found { number: u64, state: PullState, url: str } }
+
+/// The badge text; `.None` where pull requests make no sense.
+pub fn Pull.label(p: Pull) -> Option<str> {
+    match p {
+        .Loading => .Some("PR …")
+        .NotApplicable => .None
+        .Missing => .Some("No PR")
+        .Unavailable => .Some("PR unavailable")
+        .Found { number, state, .. } => .Some("#$number ${state.label()}")
+    }
+}
+
+/// Which git symbol the title bar shows.
+@derive(Copy, Eq, Show)
+pub enum Mark { Branch, Open, Draft, Merged, Conflict }
+
+@derive(Eq, Show)
+pub struct GitStatus {
+    /// The checkout's root folder.
+    pub root: str
+    /// Empty when the head is detached.
+    pub branch: str = ""
+    pub head: str = ""
+    pub linked: bool = false
+    pub dirty: bool = false
+    pub conflicts: bool = false
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    /// Lines added and deleted; `.None` when they could not be counted.
+    pub lines: Option<(u64, u64)> = .None
+    pub pull: Pull = .NotApplicable
+    pub stale: bool = false
+    /// The GitHub account that owns the remote, or empty.
+    pub owner: str = ""
+}
+
+pub fn GitStatus.name(s: GitStatus) -> str {
+    if !s.branch.is_empty() { return s.branch.clone() }
+    "Detached ${s.head[0..std.num.min(s.head.len(), 7)]}"
+}
+
+pub fn GitStatus.mark(s: GitStatus) -> Mark {
+    if s.conflicts { return .Conflict }
+    match s.pull {
+        .Found { state, .. } => match state {
+            .Open => .Open
+            .Draft => .Draft
+            .Merged => .Merged
+            .Conflict => .Conflict
+            .Closed => .Branch
+        }
+        _ => .Branch
+    }
+}
+
+/// Carries the pull request over from the last reading, so that a refresh does not flicker.
+pub fn GitStatus.keep_pull(mut s: GitStatus, old: GitStatus) {
+    if old.root != s.root || old.branch != s.branch || old.pull == Pull.NotApplicable || s.pull == Pull.NotApplicable { return }
+    s.pull = old.pull.clone()
+    s.stale = old.stale
+}
+
+/// Takes a new lookup. A failed one leaves what was known and marks it stale.
+pub fn GitStatus.set_pull(mut s: GitStatus, p: Pull) {
+    s.stale = p == Pull.Unavailable && (s.pull is .Found { .. } || s.pull == Pull.Missing)
+    if !s.stale { s.pull = p.clone() }
+}
+
+/// The long description, a fact a line.
+pub fn GitStatus.detail(s: GitStatus) -> str {
+    let out: Vec<str> = [if s.linked { "Linked worktree" } else { "Main repository checkout" }, s.root.clone()]
+    out.push(if s.branch.is_empty() { "Detached HEAD: ${s.head}" } else { "Branch: ${s.branch}" })
+    out.push(if s.dirty { "Uncommitted changes" } else { "Working tree clean" })
+    if s.conflicts { out.push("Unresolved merge conflicts in working tree") }
+    match s.lines {
+        .Some((a, d)) => if a > 0 || d > 0 { out.push("$a lines added, $d lines deleted") }
+        .None => out.push("Line changes unavailable")
+    }
+    if s.ahead > 0 { out.push("${s.ahead} commits ahead of upstream") }
+    if s.behind > 0 { out.push("${s.behind} commits behind upstream") }
+    if s.pull.label() is .Some(l) { out.push(l) }
+    if s.stale { out.push("GitHub refresh failed; showing last known PR status. Retrying automatically.") }
+    if s.pull == Pull.Unavailable { out.push("Check connectivity and GitHub access. For private repositories, use gh auth login or set GH_TOKEN / GITHUB_TOKEN.") }
+    std.text.join(out, "\n")
+}
+
+/// Reads `git status --porcelain=v2 --branch -z`.
+pub fn parse_status(out: str, root: str, linked: bool, remote: bool) -> Result<GitStatus, str> {
+    let records: Vec<str> = []
+    for r in out.split("\0") { if !r.is_empty() { records.push(r.clone()) } }
+    let s = GitStatus { root: root.clone(), linked, lines: .Some((0, 0)) }
+    let name = ""
+    // Only leading records are headers: the second path of a rename can begin with "# ".
+    let i: u64 = 0
+    while i < records.len() && records[i].starts_with("# ") {
+        let r = records[i].clone()
+        if r.starts_with("# branch.oid ") { s.head = r[13..r.len()].clone() }
+        if r.starts_with("# branch.head ") { name = r[14..r.len()].clone() }
+        if r.starts_with("# branch.ab ") {
+            let tail = r[12..r.len()].clone()
+            let counts = tail.split(" ")
+            if counts.len() != 2 || !counts[0].starts_with("+") || !counts[1].starts_with("-") { return .Err("Couldn't read Git's upstream status.") }
+            let .Some(ahead) = whole(counts[0][1..counts[0].len()].clone()) else { return .Err("Couldn't read Git's upstream status.") }
+            let .Some(behind) = whole(counts[1][1..counts[1].len()].clone()) else { return .Err("Couldn't read Git's upstream status.") }
+            s.ahead = ahead
+            s.behind = behind
+        }
+        i += 1
+    }
+    if s.head.is_empty() || name.is_empty() { return .Err("Couldn't read Git's branch status.") }
+    let detached = name == "(detached)"
+    if !detached { s.branch = name }
+    s.dirty = i < records.len()
+    s.pull = if detached || !remote { .NotApplicable } else { .Loading }
+    while i < records.len() {
+        if records[i].starts_with("u ") { s.conflicts = true }
+        // A rename's old path is a record of its own.
+        i += if records[i].starts_with("2 ") { 2 } else { 1 }
+    }
+    .Ok(s)
+}
+
+/// Adds up `git diff --numstat -z`. Binary files count as nothing.
+pub fn parse_numstat(out: str) -> Option<(u64, u64)> {
+    let added: u64 = 0
+    let deleted: u64 = 0
+    let records = out.split("\0")
+    let i: u64 = 0
+    while i < records.len() {
+        let r = records[i].clone()
+        i += 1
+        if r.is_empty() { continue }
+        let cells = r.split("\t")
+        if cells.len() < 3 { return .None }
+        if cells[0] != "-" || cells[1] != "-" {
+            let .Some(a) = whole(cells[0]) else { return .None }
+            let .Some(d) = whole(cells[1]) else { return .None }
+            added += a
+            deleted += d
+        }
+        // A rename leaves the path empty and puts the two paths in the next records.
+        if cells.len() == 3 && cells[2].is_empty() { i += 2 }
+    }
+    .Some((added, deleted))
+}
+
+/// Lines in a new file, as git counts them; `.None` for binary content.
+pub fn count_lines(data: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..data.len {
+        if data[i] == 0u8 && i < 8000 { return .None }
+        if data[i] == '\n' { n += 1 }
+    }
+    if data.len > 0 && data[data.len - 1] != '\n' { n += 1 }
+    .Some(n)
+}
+
+const UNTRACKED_FILES: u64 = 1000
+const UNTRACKED_BYTES: u64 = 16_777_216
+
+fn git_text(root: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let all: Vec<str> = ["-C", root.clone()]
+    for a in args { all.push(a.clone()) }
+    let .Some(r) = run_tool("/usr/bin/git", all, "", 5, 4_194_304) else { return .None }
+    if r.code == 0i32 { .Some(r.out) } else { .None }
+}
+
+fn line_changes(root: str, head: str) -> Option<(u64, u64)> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    // The final files are compared with HEAD, so that staged edits aren't counted twice.
+    let base = "HEAD"
+    if head == "(initial)" {
+        let .Some(empty) = git_text(root, ["hash-object", "-t", "tree", "/dev/null"]) else { return .None }
+        base = empty.trim()
+    }
+    let .Some(diff) = git_text(root, ["diff", "--numstat", "-z", "--find-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", base, "--"]) else { return .None }
+    let .Some((added, deleted)) = parse_numstat(diff) else { return .None }
+    let .Some(list) = git_text(root, ["ls-files", "--others", "--exclude-standard", "-z"]) else { return .None }
+    let paths = list.split("\0")
+    if paths.len() > UNTRACKED_FILES + 1 { return .None }
+    let left = UNTRACKED_BYTES
+    let until = std.sys.Clock.now() + 2 * SECOND
+    for p in paths {
+        if p.is_empty() { continue }
+        if std.sys.Clock.now() > until { return .None }
+        let path = "$root/$p"
+        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+        // Links and pipes are left out: reading them could leave the checkout or never end.
+        if st.kind != std.sys.FileKind.File { continue }
+        if st.len > left { return .None }
+        let data = try { std.sys.Fs.read_regular_bounded(path, left)? } catch { std.sys.IoError { .. } => return .None }
+        left -= std.num.min(left, data.len())
+        added += count_lines(data.view_of()) ?? 0
+    }
+    .Some((added, deleted))
+}
+
+/// The status of the checkout that holds `folder`; `.Ok(.None)` when there is none.
+pub fn read_status(folder: str) -> Result<Option<GitStatus>, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(inside) = run_tool("/usr/bin/git", ["-C", folder.clone(), "rev-parse", "--is-inside-work-tree"], "", 5, 65_536) else { return .Err("Couldn't determine the checkout's Git status.") }
+    if inside.code == 128i32 && inside.err.starts_with("fatal: not a git repository") { return .Ok(.None) }
+    if inside.code != 0i32 { return .Err("Couldn't determine the checkout's Git status.") }
+    if inside.out.trim() == "false" { return .Ok(.None) }
+    let .Some(top) = git_text(folder, ["rev-parse", "--show-toplevel"]) else { return .Err("Couldn't read Git's checkout status.") }
+    let root = std.sys.Fs.resolve(if top.ends_with("\n") { top[0..top.len() - 1].clone() } else { top }) catch { std.sys.IoError { .. } => return .Err("Couldn't read Git's checkout status.") }
+    let .Some(trees) = git_text(root, ["worktree", "list", "--porcelain"]) else { return .Err("Couldn't read Git's checkout status.") }
+    let linked = false
+    for w in parse_worktrees(trees) { if w.path == root { linked = !w.main } }
+    let .Some(text) = git_text(root, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"]) else { return .Err("Couldn't read Git's checkout status.") }
+    let remotes = remote_names(root)
+    match parse_status(text, root, linked, !remotes.is_empty()) {
+        .Err(e) => .Err(e)
+        .Ok(s) => {
+            let remote = if remotes.contains("origin") { "origin" } else if remotes.is_empty() { "" } else { remotes[0].clone() }
+            if !remote.is_empty() && git_text(root, ["remote", "get-url", "--", remote]) is .Some(url) && repository_name(url.trim()) is .Some(r) { s.owner = r.split("/")[0].clone() }
+            if s.dirty { s.lines = line_changes(root, s.head) }
+            .Ok(.Some(s))
+        }
+    }
+}
+
+fn remote_names(root: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for r in (git_text(root, ["remote"]) ?? "").lines() { if !r.is_empty() { out.push(r.clone()) } }
+    out
+}
+
+/// `owner/repo` of a GitHub remote; `.None` for anything else.
+pub fn repository_name(remote: str) -> Option<str> {
+    let text = if remote.starts_with("git@github.com:") { "ssh://git@github.com/${remote[15..remote.len()]}" } else { remote.clone() }
+    let url = std.url.parse(text) catch { std.Malformed { .. } => return .None }
+    if std.text.ascii_lower_str(url.host) != "github.com" || url.port is .Some(_) || url.query is .Some(_) || url.fragment is .Some(_) { return .None }
+    if url.scheme != "https" && url.scheme != "ssh" && url.scheme != "git" { return .None }
+    let path = if url.path.ends_with(".git") { url.path[0..url.path.len() - 4].clone() } else { url.path.clone() }
+    let parts = path.split("/")
+    if parts.len() != 3 || !parts[0].is_empty() { return .None }
+    for i in 1..3 {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return .None }
+        for k in 0..parts[i].len() {
+            let b = parts[i].byte(k)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') { return .None }
+        }
+    }
+    .Some("${parts[1]}/${parts[2]}")
+}

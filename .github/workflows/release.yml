@@ -1,0 +1,96 @@
+name: Release
+
+# Pushing a tag like v0.1.0 tests, builds, signs and notarizes Bungur.app and puts it as a DMG on the
+# matching GitHub release. The tag must match `version` in package.blood.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: 0.0.28
+
+jobs:
+  dmg:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check version matches tag
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version in package.blood" >&2
+            exit 1
+          fi
+
+      - name: Install Blood
+        run: |
+          archive="blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/SHA256SUMS.txt"
+          grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar -xzf "$archive"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: blood check && blood lint && blood test
+
+      - name: Build
+        run: tools/bundle.sh --universal
+
+      # The Developer ID certificate and the notary API key go into a throwaway
+      # keychain that the last step deletes.
+      - name: Import signing credentials
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_API_KEY_BASE64: ${{ secrets.NOTARY_API_KEY_BASE64 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER: ${{ secrets.NOTARY_API_ISSUER }}
+        run: |
+          for name in DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD NOTARY_API_KEY_BASE64 NOTARY_API_KEY_ID NOTARY_API_ISSUER; do
+            if [ -z "${!name}" ]; then
+              echo "$name secret is not set" >&2
+              exit 1
+            fi
+          done
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          password=$(openssl rand -base64 24)
+          echo "::add-mask::$password"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer_id.p12"
+          security import "$RUNNER_TEMP/developer_id.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          echo "$NOTARY_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials bungur-notary --keychain "$keychain" \
+            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_API_KEY_ID" --issuer "$NOTARY_API_ISSUER"
+          rm "$RUNNER_TEMP/developer_id.p12" "$RUNNER_TEMP/notary.p8"
+
+      - name: Sign, notarize and package DMG
+        run: echo "DMG=$(tools/release.sh --notarize)" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '## Install\n\nOpen the DMG and drag Bungur into Applications.\n' > "$RUNNER_TEMP/notes.md"
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --title "Bungur $GITHUB_REF_NAME" --generate-notes --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$GITHUB_REF_NAME" "$DMG" "$DMG.sha256" dist/bungur.rb --clobber
+
+      - name: Delete signing keychain
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN:-}" ]; then
+            security delete-keychain "$KEYCHAIN"
+          fi

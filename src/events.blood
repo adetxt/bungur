@@ -1,0 +1,947 @@
+/// Routes what the system reports: keys and text, the pointer, window changes and shell output.
+namespace bungur
+
+const NEAR: f32 = 3.0
+/// The most a pane reads from its shell in one turn, so that one loud program can't starve the rest.
+const READ_MAX: u64 = 1_048_576
+/// The longest a pane reads before the next frame.
+const READ_NS: u64 = 8_000_000
+
+fn on_msg(mut w: Win, move msg: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    w.queue.push(move msg)
+    c
+}
+
+fn Live.route(mut l: Live, ev: ui.engine.HostEvent) needs { ui.WindowHost } { let _ = l.sh.route_event_with(ev, mut l.scene, mut l.win, draw, on_msg) }
+
+fn Live.step(mut l: Live) -> ui.engine.FrameKind needs { ui.WindowHost } { l.scene.step_host_with(l.win, mut l.sh, draw) }
+
+fn App.to_scene(mut a: App, li: u64, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
+    a.lives[li].route(ev)
+}
+
+const HOVER_NS: u64 = 400_000_000
+const LEAVE_NS: u64 = 200_000_000
+
+/// Handles one event of window `li`.
+pub fn App.event(mut a: App, mut conns: Conns, li: u64, ev: ui.engine.HostEvent) needs { Desk } {
+    if ev.kind == EV_SHELL {
+        for i in 0..a.wakes.len() { if a.wakes[i].fd == ev.a { a.wakes[i].fired = true } }
+        return
+    }
+    if ev.kind == ui.engine.EV_HOTKEY { a.hotkey(mut conns, li, ev.a); return }
+    if ev.kind == ui.EV_REOPEN {
+        let shown = false
+        for l in a.lives { if !l.closed && !l.win.quick { shown = true } }
+        if !shown { let _ = a.new_window(mut conns, Begin {}) }
+        return
+    }
+    if a.lives[li].closed {
+        if ev.kind == ui.engine.EV_QUIT && (ev.mods & 1u32) != 0u32 { a.quit = true }
+        return
+    }
+    a.menus_at = std.num.min(a.menus_at, 1)
+    match ev.kind {
+        // On Linux the window library takes Control+Q for itself; it belongs to the program or a binding.
+        ui.engine.EV_QUIT if !on_mac() && termview.mods_from_host(a.held_mods).ctrl => a.key(mut conns, li, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: a.held_mods, a: 113i32, b: 0i32, t_ns: ev.t_ns })
+        ui.engine.EV_QUIT => a.act(mut conns, li, if (ev.mods & 1u32) != 0u32 { Action.Quit } else { Action.CloseWindow })
+        ui.engine.EV_RESIZE => {
+            a.lives[li].win.w = ev.a.to_f32() / 16.0
+            a.lives[li].win.h = ev.b.to_f32() / 16.0
+            a.lives[li].dirty = true
+            a.unhover(li)
+            a.to_scene(li, ev)
+        }
+        ui.engine.EV_FOCUS | ui.engine.EV_BLUR => {
+            a.lives[li].win.active = ev.kind == ui.engine.EV_FOCUS
+            a.unhover(li)
+            if ev.kind == ui.engine.EV_FOCUS { a.lives[li].had_keys = true } else {
+                a.keys.reset()
+                if a.lives[li].win.quick && a.lives[li].had_keys && a.cfg.quick.autohide && a.lives[li].visible { a.show_quick(li, false) }
+            }
+            a.refocus(li)
+            a.to_scene(li, ev)
+        }
+        ui.engine.EV_KEY => a.key(mut conns, li, ev)
+        ui.engine.EV_TEXT | ui.engine.EV_COMMIT => {
+            let s = if ev.kind == ui.engine.EV_COMMIT { ime_text(a.lives[li].sh, true) } else { char_text(ev.b) }
+            if !(a.lives[li].win.modal is .None) { a.modal_text(li, s) } else if a.seeking(li) { a.seek_text(li, composed_text(s)) } else if a.leave_ended(mut conns, li) {} else if a.typed_key(ev, s) is .Some(k) { a.press(mut conns, li, typed_chord(k), k) } else { a.to_pane(li, ev, composed_text(s)) }
+        }
+        ui.engine.EV_PREEDIT => {
+            let s = ime_text(a.lives[li].sh, false)
+            if a.lives[li].win.modal is .None { a.to_pane(li, ev, s) }
+        }
+        ui.engine.EV_KEY_UP => if a.lives[li].win.modal is .None { a.to_pane(li, ev, "") }
+        ui.engine.EV_MODS => if a.lives[li].win.modal is .None {
+            a.to_pane(li, ev, "")
+            if a.held_mods != ev.mods { a.lives[li].dirty = true }
+            a.held_mods = ev.mods
+            a.relink(li)
+        }
+        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP | ui.engine.EV_SCROLL => a.pointer(mut conns, li, ev)
+        _ => a.to_scene(li, ev)
+    }
+}
+
+fn char_text(cp: i32) -> str {
+    let s = ""
+    if cp > 0i32 && std.text.Char.check(cp.to_u32()) is .Some(c) { std.text.push_char(mut s, c) }
+    s
+}
+
+/// Closes the pane with the keys when its program has ended and it only waits for a key.
+fn App.leave_ended(mut a: App, mut conns: Conns, li: u64) -> bool needs { Desk } {
+    let .Some(p) = a.front(li) else { return false }
+    if !a.lives[li].win.panes[p].ended || a.lives[li].win.panes[p].readonly { return false }
+    let id = a.lives[li].win.panes[p].id
+    a.close_pane(mut conns, li, id)
+    true
+}
+
+/// The input method's committed text, or the text it is still composing.
+fn ime_text(sh: ui.Window, commit: bool) -> str needs { ui.WindowHost } {
+    let size: u64 = 512
+    for _ in 0..3 {
+        let buf = Vec.filled<u8>(size, 0u8)
+        let n = if commit { sh.ime_commit(mut buf.items.slice_mut(0, size)) } else { sh.ime_preedit(mut buf.items.slice_mut(0, size)) }
+        if n <= size { return std.text.from_utf8_lossy(buf.slice(0, n)) }
+        size = n
+    }
+    ""
+}
+
+/// A system-wide key: `id` counts the config's bindings from 1.
+fn App.hotkey(mut a: App, mut conns: Conns, li: u64, id: i32) needs { Desk } {
+    if id < 1i32 || id.to_u64() > a.cfg.binds.len() { return }
+    let actions = a.cfg.binds[id.to_u64() - 1].actions.clone()
+    for x in actions { a.act(mut conns, if li < a.lives.len() { li } else { 0 }, x) }
+}
+
+fn App.key(mut a: App, mut conns: Conns, li: u64, ev: ui.engine.HostEvent) needs { Desk } {
+    a.unhover(li)
+    let mods = termview.mods_from_host(ev.mods)
+    let known = termview.key_from_host(ev.a, mods)
+    if !(a.lives[li].win.modal is .None) {
+        // The app's own keys go on working behind a list or the settings.
+        let open = a.lives[li].win.modal is .Picker { .. } || a.lives[li].win.modal is .Settings(_) || a.lives[li].win.modal is .About
+        if open && known is .Some(k) && a.app_key(chord_of(k, mods)) is .Some(x) { a.act(mut conns, li, x); return }
+        // Plain characters arrive again as text, so only named keys and chords are handled here.
+        if known is .Some(k) { a.modal_key(mut conns, li, modal_chord(chord_of(k, mods))) }
+        return
+    }
+    let .Some(key) = known else { a.to_pane(li, ev, ""); return }
+    let chord = chord_of(key, mods)
+    if !chord.cmd && a.leave_ended(mut conns, li) { return }
+    a.press(mut conns, li, chord, ev)
+}
+
+/// What `chord` does to the app as a whole, whatever is open in the window.
+fn App.app_key(a: App, chord: Chord) -> Option<Action> {
+    if !chord.cmd && !chord.ctrl && !chord.alt { return .None }
+    let out: Option<Action> = .None
+    for b in a.cfg.binds {
+        if !b.table.is_empty() || b.chords.len() != 1 || b.actions.len() != 1 || b.chords[0] != chord { continue }
+        out = match b.actions[0] { .NewWindow | .CloseWindow | .CloseAll | .ReloadConfig | .Settings | .QuickTerminal | .Palette | .Quit | .Visibility => .Some(b.actions[0].clone()), _ => .None }
+    }
+    out
+}
+
+/// On systems without a Command key, Control does its work in text fields.
+fn modal_chord(c: Chord) -> Chord {
+    if termview.HostPlatform.current() == .MacOs || !c.ctrl { return c }
+    let out = c
+    out.ctrl = false
+    out.cmd = true
+    out
+}
+
+/// Looks a key up in the bindings and does what they say, or hands it to the program.
+fn App.press(mut a: App, mut conns: Conns, li: u64, chord: Chord, ev: ui.engine.HostEvent) needs { Desk } {
+    if a.cfg.hide_pointer && !chord.cmd && !a.headless { Mac.hide_pointer() }
+    match a.keys.press(a.cfg.binds, chord, [ev]) {
+        .Unbound => a.to_pane(li, ev, "")
+        .Pending => {}
+        .Abort(held) => {
+            for group in held { for e in group { a.to_pane(li, e, "") } }
+            a.press(mut conns, li, chord, ev)
+        }
+        .Match(i) => {
+            let b = a.cfg.binds[i].clone()
+            if b.actions.is_empty() || (b.performable && !a.can(li, b.actions[0])) || b.actions[0] == Action.None { a.to_pane(li, ev, ""); return }
+            for x in b.actions { if li < a.lives.len() { a.act(mut conns, li, x) } }
+            if b.passes { a.to_pane(li, ev, "") }
+        }
+    }
+}
+
+/// Hands an event to the pane with the keys.
+fn App.to_pane(mut a: App, li: u64, ev: ui.engine.HostEvent, text: str) needs { std.sys.Clock, Mac } {
+    if a.seeking(li) && ev.kind != ui.engine.EV_MODS {
+        if ev.kind == ui.engine.EV_KEY && termview.key_from_host(ev.a, termview.mods_from_host(ev.mods)) is .Some(k) {
+            let c = chord_of(k, termview.mods_from_host(ev.mods))
+            // The space bar arrives once, as a key; other characters arrive again as text.
+            if c.key == .Char(' ') && !c.cmd && !c.ctrl { a.seek_text(li, " ") } else { a.seek_key(li, modal_chord(c)) }
+        }
+        return
+    }
+    if a.lives[li].win.pane_index(a.lives[li].win.focused()) is .Some(p) { a.pane_event(li, p, ev, 0.0, 0.0, text) }
+}
+
+/// Translates an event for pane `p`, whose corner is at `x`, `y`.
+fn App.pane_event(mut a: App, li: u64, p: u64, ev: ui.engine.HostEvent, x: f32, y: f32, text: str) needs { std.sys.Clock, Mac } {
+    let local = ev
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        local.a = ev.a - (x * 16.0).to_i32()
+        local.b = ev.b - (y * 16.0).to_i32()
+    }
+    let id = a.lives[li].win.panes[p].id
+    let still = a.lives[li].win.panes[p].readonly
+    if ev.kind == ui.engine.EV_SCROLL { local.b = (ev.b.to_f32() * if ui.engine.wheel_precise(ev.mods) { a.cfg.scroll_fine } else { a.cfg.scroll_lines / 3.0 }).to_i32() }
+    let m = a.lives[li].win.panes[p].state.metrics
+    let size = a.lives[li].win.panes[p].state.term.size()
+    let mx = a.lives[li].win.mouse_x - x
+    let my = a.lives[li].win.mouse_y - y
+    let input: Option<termview.PaneInput> = .None
+    if a.exact_key(ev) is .Some(k) { input = .Some(termview.PaneInput.Key(k)) } else { input = termview.translate_host_event(local, m, size, mx, my, text, mut a.lives[li].win.panes[p].tracker) }
+    if input is .Some(given) {
+        let now = std.sys.Clock.now()
+        let keyed = match given { .Key(k) => !(k.action is .Release), .Commit { .. } => true, _ => false }
+        let before = a.actions.len()
+        a.lives[li].win.panes[p].state.handle_input(given, now, mut a.actions)
+        if a.lives[li].win.panes[p].state.dirty { a.lives[li].dirty = true }
+        if still { a.actions = std.mem.take(mut a.actions).filter { x => !(x is .SendBytes(_)) } } else if keyed && a.actions.len() > before { a.typed(li, p, now) }
+        a.owner(li, id)
+    }
+}
+
+/// Looks for a link again when a key that links need goes down or up.
+fn App.relink(mut a: App, li: u64) needs { std.sys.Fs, ui.WindowHost, Mac } {
+    let panes: Vec<Placed> = []
+    let lines: Vec<Divider> = []
+    a.lives[li].win.layout(mut panes, mut lines)
+    let (x, y) = (a.lives[li].win.mouse_x, a.lives[li].win.mouse_y)
+    for q in panes {
+        if !q.rect.contains(x, y) { continue }
+        let .Some(p) = a.lives[li].win.pane_index(q.pane) else { continue }
+        if a.lives[li].win.panes[p].mouse.hold != .None { continue }
+        let mods = termview.mods_from_host(a.held_mods)
+        a.aim_link(li, p, x - q.rect.x, y - q.rect.y, mods, a.gives_mouse(li, p, mods))
+        if a.lives[li].win.modal is .None && a.lives[li].grab == .None { a.aim_pane(li, q.pane) }
+    }
+}
+
+/// Carries out what panes asked for. `pane` is who asked.
+fn App.owner(mut a: App, li: u64, pane: u64) {
+    for i in 0..a.actions.len() { a.asked.push((li, pane, a.actions[i].clone())) }
+    a.actions.clear()
+}
+
+fn App.pointer(mut a: App, mut conns: Conns, li: u64, ev: ui.engine.HostEvent) needs { Desk } {
+    if ev.kind != ui.engine.EV_SCROLL {
+        a.lives[li].win.mouse_x = ev.a.to_f32() / 16.0
+        a.lives[li].win.mouse_y = ev.b.to_f32() / 16.0
+    }
+    let (x, y) = (a.lives[li].win.mouse_x, a.lives[li].win.mouse_y)
+    if a.lives[li].win.modal is .Rename { .. } && ev.kind == ui.engine.EV_DOWN { a.submit(li) }
+    if ev.kind == ui.engine.EV_SCROLL && a.lives[li].win.modal is .Picker { items, shown, off, .. } {
+        let next = std.num.clamp(off - ev.b.to_f32() / 16.0, 0.0, scroll_end(items, shown))
+        if a.lives[li].scene.rect_of(ui.key("window").child("modal").child("place").child("picker")) is .Some(r) && r.contains(x, y) && next != off {
+            let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+            if move modal is .Picker { title, line, items: all, shown: found, at: chosen, .. } { a.lives[li].win.modal = Modal.Picker { title, line, items: all, shown: found, at: chosen, off: next } }
+            a.lives[li].dirty = true
+        }
+        return
+    }
+    if !(a.lives[li].win.modal is .None || a.lives[li].win.modal is .Rename { .. }) {
+        a.aim(li, .Default)
+        a.to_scene(li, ev)
+        return
+    }
+    // The card and the update button lie over the terminals.
+    let window = ui.key("window")
+    let floats = false
+    for id in [window.child("card").child("body"), window.child("pillbox").child("pill")] { if a.lives[li].scene.rect_of(id) is .Some(r) && r.contains(x, y) { floats = true } }
+    if a.lives[li].win.card is .None && a.lives[li].win.shared.update.text().is_empty() { floats = false }
+    if ev.kind == ui.engine.EV_DOWN && !floats { a.unhover(li) }
+    let panes: Vec<Placed> = []
+    let lines: Vec<Divider> = []
+    a.lives[li].win.layout(mut panes, mut lines)
+    let over: Option<Placed> = .None
+    for p in panes { if p.rect.contains(x, y) { over = .Some(p) } }
+    let line: Option<Divider> = .None
+    for d in lines { if x >= d.rect.x - NEAR && x <= d.rect.x + d.rect.w + NEAR && y >= d.rect.y - NEAR && y <= d.rect.y + d.rect.h + NEAR { line = .Some(d) } }
+    let side = a.lives[li].win.side()
+    let edge = side > 0.0 && y > a.lives[li].win.top() && std.f32.abs(x - side) <= NEAR
+    // So does the find bar over its own one. A press there gives it the keys, and one beside it takes them away.
+    if !floats && over is .Some(q) && a.lives[li].win.pane_index(q.pane) is .Some(i) && !(a.lives[li].win.panes[i].seek is .None) {
+        floats = seek_place(q.rect).contains(x, y)
+        if ev.kind == ui.engine.EV_DOWN {
+            if floats { a.focus_pane(li, q.pane) }
+            a.key_seek(li, i, floats)
+        }
+    }
+    if floats { over = .None; line = .None; edge = false }
+    let on_grip = panes.len() > 1 && line is .None && over is .Some(g) && y < g.rect.y + HANDLE_H && std.f32.abs(x - g.rect.x - g.rect.w / 2.0) <= HANDLE_W / 2.0
+    let handle: u64 = if panes.len() > 1 && line is .None && over is .Some(g) && y < g.rect.y + g.rect.h * 0.2 { g.pane } else { 0 }
+    if a.lives[li].win.handle != handle { a.lives[li].win.handle = handle; a.lives[li].dirty = true }
+
+    if ev.kind == ui.engine.EV_DOWN {
+        a.lives[li].grab = if edge { Grab.Edge } else if line is .Some(d) { Grab.Divider(d.node) } else if on_grip && over is .Some(q) { Grab.Handle(q.pane) } else if over is .Some(p) { Grab.Pane(p.pane) } else { Grab.Scene }
+        if line is .Some(d) && a.lives[li].grab == .Divider(d.node) {
+            let now = std.sys.Clock.now()
+            let was = a.lives[li].pressed
+            a.lives[li].pressed = (d.node, now)
+            if was.0 == d.node && now - was.1 < 400_000_000 && !a.lives[li].win.tabs.items.is_empty() {
+                let t = a.lives[li].win.tabs.selected
+                a.lives[li].win.tabs.items[t].splits.equalize()
+                a.lives[li].grab = .None
+                a.lives[li].dirty = true
+                return
+            }
+        }
+        if over is .Some(p) && a.lives[li].grab == .Pane(p.pane) {
+            a.focus_pane(li, p.pane)
+            if ui.engine.button_from_mods(ev.mods) == .Right && a.lives[li].win.pane_index(p.pane) is .Some(i) && !a.gives_mouse(li, i, termview.mods_from_host(ev.mods | a.held_mods)) {
+                a.lives[li].grab = .None
+                a.right_click(mut conns, li)
+                return
+            }
+        }
+    }
+    match a.lives[li].grab {
+        .Edge => if ev.kind == ui.engine.EV_MOVE {
+            a.lives[li].win.sidebar_w = std.f32.round(std.num.clamp(x, SIDEBAR_MIN, SIDEBAR_MAX))
+            a.saved.sidebar_width = a.lives[li].win.sidebar_w.to_f64()
+            a.lives[li].dirty = true
+        } else if ev.kind == ui.engine.EV_UP { a.share_sidebar() }
+        .Divider(node) => if ev.kind == ui.engine.EV_MOVE {
+            for d in lines { if d.node == node {
+                let share = if d.beside { (x - d.area.x) / std.num.max(d.area.w, 1.0) } else { (y - d.area.y) / std.num.max(d.area.h, 1.0) }
+                let t = a.lives[li].win.tabs.selected
+                a.lives[li].win.tabs.items[t].splits.set_ratio(node, share, if d.beside { d.area.w } else { d.area.h })
+                a.lives[li].dirty = true
+            } }
+        }
+        .Handle(id) => a.carry_pane(li, id, ev.kind, over)
+        .Pane(id) => {
+            for p in panes { if p.pane == id && a.lives[li].win.pane_index(id) is .Some(i) { if ev.kind == ui.engine.EV_SCROLL { a.pane_event(li, i, ev, p.rect.x, p.rect.y, "") } else { a.pane_mouse(li, i, ev, p.rect.x, p.rect.y) } } }
+        }
+        .Scene => a.to_scene(li, ev)
+        .None => {
+            if !edge && line is .None && !on_grip && over is .Some(p) { a.aim_pane(li, p.pane) } else { a.aim(li, if edge { .ResizeEW } else if line is .Some(d) { if d.beside { .ResizeEW } else { .ResizeNS } } else if on_grip { .Pointer } else { .Default }) }
+            if ev.kind == ui.engine.EV_SCROLL && a.lives[li].win.has_tabbar() && y >= a.lives[li].win.top() && y < a.lives[li].win.top() + TABBAR_H {
+                a.lives[li].win.bar_x -= (ev.a + ev.b).to_f32() / 16.0
+                a.hold_bar(li)
+                return
+            }
+            if over is .Some(p) && line is .None && !edge {
+                if ev.kind == ui.engine.EV_MOVE && a.cfg.focus_follows && a.lives[li].win.active { a.focus_pane(li, p.pane) }
+                if a.lives[li].win.pane_index(p.pane) is .Some(i) { if ev.kind == ui.engine.EV_SCROLL { a.pane_event(li, i, ev, p.rect.x, p.rect.y, "") } else { a.pane_mouse(li, i, ev, p.rect.x, p.rect.y) } }
+                // The chrome still hears moves, so its hover marks clear.
+                if ev.kind == ui.engine.EV_MOVE { a.to_scene(li, ev) }
+            } else { a.to_scene(li, ev) }
+        }
+    }
+    if ev.kind == ui.engine.EV_UP { a.lives[li].grab = .None }
+}
+
+/// What a right click on a terminal does.
+fn App.right_click(mut a: App, mut conns: Conns, li: u64) needs { Desk } {
+    a.lives[li].dirty = true
+    match a.cfg.right_click {
+        .Menu => a.pane_menu(li)
+        .Paste => a.paste(li)
+        .Copy => a.copy_out(li, .Plain)
+        .CopyOrPaste => if a.selected(li, .Plain, false) is .Some(_) { a.copy_out(li, .Plain) } else { a.paste(li) }
+        .Ignore => {}
+    }
+}
+
+/// Moves a split pane that is dragged by its handle: `over` is the pane under the pointer.
+fn App.carry_pane(mut a: App, li: u64, id: u64, kind: u32, over: Option<Placed>) needs { std.sys.Clock } {
+    let (x, y) = (a.lives[li].win.mouse_x, a.lives[li].win.mouse_y)
+    if kind == ui.engine.EV_MOVE {
+        a.lives[li].win.carried = .Some(id)
+        a.lives[li].win.pane_drop = if over is .Some(p) && p.pane != id { .Some((p.pane, nearest_side(p.rect, x, y))) } else { .None }
+    }
+    if kind == ui.engine.EV_UP {
+        if a.lives[li].win.pane_drop is .Some((to, side)) && a.lives[li].win.tabs.tab_of_pane(id) is .Some(t) && a.lives[li].win.tabs.items[t].splits.contains(to) {
+            if a.lives[li].win.tabs.items[t].splits.remove(id) { let _ = a.lives[li].win.tabs.items[t].splits.insert(to, id, side) }
+        }
+        a.lives[li].win.carried = .None
+        a.lives[li].win.pane_drop = .None
+        a.focus_pane(li, id)
+    }
+    a.lives[li].dirty = true
+}
+
+/// The side of `r` the point is closest to, measured as a share of its width and height.
+pub fn nearest_side(r: Rect, x: f32, y: f32) -> Dir {
+    let across = (x - r.x) / std.num.max(r.w, 1.0)
+    let down = (y - r.y) / std.num.max(r.h, 1.0)
+    let best = std.num.min(std.num.min(across, 1.0 - across), std.num.min(down, 1.0 - down))
+    if best == across { .Left } else if best == 1.0 - across { .Right } else if best == down { .Up } else { .Down }
+}
+
+// Hovering
+
+/// Puts the card and the tooltip away until the pointer reaches something else.
+pub fn App.unhover(mut a: App, li: u64) {
+    a.lives[li].hover.spent = true
+    if a.lives[li].win.card is .None && a.lives[li].win.tip is .None { return }
+    a.lives[li].win.card = .None
+    a.lives[li].win.tip = .None
+    a.lives[li].dirty = true
+}
+
+/// Shows or hides the card and the tooltip for where the pointer rests now.
+fn App.rest(mut a: App, li: u64, now: u64) {
+    let (x, y) = (a.lives[li].win.mouse_x, a.lives[li].win.mouse_y)
+    let tab: u64 = 0
+    let spot = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let text = ""
+    let idle = a.lives[li].win.active && a.lives[li].win.modal is .None && a.lives[li].win.dragging is .None && a.lives[li].grab == .None
+    let on_card = a.lives[li].win.card is .Some(_) && a.lives[li].scene.rect_of(ui.key("window").child("card").child("body")) is .Some(c) && c.contains(x, y)
+    if idle && !on_card {
+        for r in a.lives[li].win.tabs.rows() { if r is .Item { tab: i } && a.lives[li].scene.rect_of(row_id(a.lives[li].win, r)) is .Some(b) && b.contains(x, y) && y >= a.lives[li].win.top() { tab = a.lives[li].win.tabs.items[i].id; spot = plain_rect(b) } }
+        for (id, words_shown) in a.lives[li].win.tips() { if a.lives[li].scene.rect_of(id) is .Some(b) && b.contains(x, y) { text = words_shown.clone() } }
+        if tab == 0 && text.is_empty() && !a.lives[li].win.tabs.items.is_empty() && a.lives[li].scene.rect_of(ui.key("window").child("title").child("context").child("text")) is .Some(b) && b.contains(x, y) {
+            // The title bar's own card describes the selected tab, below the line.
+            if a.lives[li].win.folder_of(a.lives[li].win.tabs.selected) is .Some(f) && f.status is .Some(_) {
+                tab = a.lives[li].win.tabs.items[a.lives[li].win.tabs.selected].id
+                spot = plain_rect(b)
+            } else { text = a.lives[li].win.context_text() }
+        }
+    }
+    let hot = if spot.y >= a.lives[li].win.top() { tab } else { 0 }
+    if a.lives[li].win.hot_tab != hot && !on_card { a.lives[li].win.hot_tab = hot; a.lives[li].dirty = true }
+    if on_card { a.lives[li].hover.left = 0; return }
+    if tab != a.lives[li].hover.tab || text != a.lives[li].hover.text {
+        a.lives[li].hover.tab = tab
+        a.lives[li].hover.text = text.clone()
+        a.lives[li].hover.since = now
+        a.lives[li].hover.spent = false
+        if a.lives[li].win.tip is .Some(_) { a.lives[li].win.tip = .None; a.lives[li].dirty = true }
+    }
+    if a.lives[li].hover.spent { return }
+    let waited = now - a.lives[li].hover.since
+    if tab != 0 {
+        a.lives[li].hover.left = 0
+        let shown: u64 = if a.lives[li].win.card is .Some(c) { c.tab } else { 0 }
+        if shown != tab && (shown != 0 || waited >= HOVER_NS) && a.lives[li].win.tabs.index_of(tab) is .Some(i) {
+            let (cx, cy) = card_place(a.lives[li].win, spot, card_height(a.lives[li].win, i))
+            a.lives[li].win.card = .Some(Card { tab, x: cx, y: cy })
+            a.lives[li].dirty = true
+        }
+    } else if a.lives[li].win.card is .Some(_) {
+        if a.lives[li].hover.left == 0 { a.lives[li].hover.left = now }
+        if now - a.lives[li].hover.left >= LEAVE_NS { a.lives[li].win.card = .None; a.lives[li].hover.left = 0; a.lives[li].dirty = true }
+    }
+    if !text.is_empty() && waited >= HOVER_NS && a.lives[li].win.tip is .None {
+        a.lives[li].win.tip = .Some(Tip { text: text.clone(), x, y })
+        a.lives[li].dirty = true
+    }
+}
+
+/// Where the card for the tab at `spot` goes: beside a sidebar tab, below any other, inside the window.
+pub fn card_place(w: Win, spot: Rect, height: f32) -> (f32, f32) {
+    let beside = w.side() > 0.0 && spot.x < w.side()
+    let x = if beside { spot.x + spot.w + 6.0 } else { spot.x }
+    let y = if beside { spot.y } else { spot.y + spot.h + 6.0 }
+    if x + CARD_W > w.w - 6.0 { x = if beside { spot.x - CARD_W - 6.0 } else { w.w - CARD_W - 6.0 } }
+    if y + height > w.h - 6.0 { y = if beside { w.h - height - 6.0 } else { spot.y - height - 6.0 } }
+    (std.num.max(x, 6.0), std.num.max(y, 4.0))
+}
+
+/// Keeps the tab bar's scroll inside its tabs.
+fn App.hold_bar(mut a: App, li: u64) {
+    let list = list_id(a.lives[li].win)
+    let .Some(all) = a.lives[li].scene.rect_of(list) else { return }
+    let .Some(room) = a.lives[li].scene.rect_of(ui.key("window").child("tabbar").child("bar").child("clip")) else { return }
+    // The list's own width shrinks by what is scrolled away.
+    let rows = a.lives[li].win.tabs.rows()
+    let wide: f32 = 12.0
+    for r in rows { if a.lives[li].scene.rect_of(row_id(a.lives[li].win, r)) is .Some(b) { wide += b.w + 3.0 } }
+    let _ = all
+    a.lives[li].win.bar_x = std.num.clamp(a.lives[li].win.bar_x, 0.0, std.num.max(wide - room.w, 0.0))
+    a.lives[li].dirty = true
+}
+
+/// Scrolls the tab bar so that a newly selected tab is in view.
+fn App.follow_tab(mut a: App, li: u64) {
+    if a.lives[li].win.tabs.items.is_empty() { return }
+    let id = a.lives[li].win.tabs.items[a.lives[li].win.tabs.selected].id
+    if !a.lives[li].win.has_tabbar() { a.lives[li].seen_tab = 0; return }
+    if a.lives[li].seen_tab == id { return }
+    let row = Row.Item { tab: a.lives[li].win.tabs.selected }
+    let .Some(b) = a.lives[li].scene.rect_of(row_id(a.lives[li].win, row)) else { return }
+    let .Some(room) = a.lives[li].scene.rect_of(ui.key("window").child("tabbar").child("bar").child("clip")) else { return }
+    a.lives[li].seen_tab = id
+    let was = a.lives[li].win.bar_x
+    if b.x < room.x + 6.0 { a.lives[li].win.bar_x -= room.x + 6.0 - b.x } else if b.right() > room.right() - 6.0 { a.lives[li].win.bar_x += b.right() - room.right() + 6.0 }
+    if a.lives[li].win.bar_x != was { a.hold_bar(li) }
+}
+
+/// The pointer over a terminal: a hand on links, a cross while Option can take a block, and else a text cursor.
+fn App.aim_pane(mut a: App, li: u64, pane: u64) needs { ui.WindowHost, Mac } {
+    let .Some(i) = a.lives[li].win.pane_index(pane) else { return a.aim(li, .Default) }
+    let place: Rect = a.lives[li].win.place_of(pane) ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let bar = a.lives[li].win.panes[i].state.over_scrollbar(a.lives[li].win.mouse_x - place.x, a.lives[li].win.mouse_y - place.y)
+    let link = a.lives[li].win.panes[i].link is .Some(_)
+    if bar || link || !termview.mods_from_host(a.held_mods).alt { return a.aim(li, if bar { .Default } else if link { .Pointer } else { .Text }) }
+    a.aim(li, .Text)
+    // The window library has no cross, so the system is asked for it.
+    if !a.headless && !a.lives[li].cross { a.lives[li].cross = true; let _ = mac_do("cross") }
+}
+
+fn App.aim(mut a: App, li: u64, c: ui.PointerCursor) needs { ui.WindowHost, Mac } {
+    if a.lives[li].cross && !(c == .Text && termview.mods_from_host(a.held_mods).alt) {
+        a.lives[li].cross = false
+        let _ = mac_do("uncross")
+        // Whatever comes next has to be set again.
+        let _ = a.lives[li].sh.set_cursor(.Default)
+        a.lives[li].cursor = .Default
+    }
+    if a.lives[li].cursor == c { return }
+    a.lives[li].cursor = c
+    let _ = a.lives[li].sh.set_cursor(c)
+}
+
+// Shells
+
+/// Reads every shell that has written something. True when one still has more.
+fn App.read_shells(mut a: App, mut conns: Conns) -> bool needs { Desk } {
+    let more = false
+    let ended: Vec<(u64, u64, u64)> = []
+    for w in 0..a.wakes.len() {
+        if !a.wakes[w].fired { continue }
+        let pane = a.wakes[w].pane
+        let .Some((li, p)) = a.find_pane(pane) else { continue }
+        a.scratch.clear()
+        let pulse = conns.read(pane, mut a.scratch, READ_MAX, std.sys.Clock.now() + READ_NS)
+        let now = std.sys.Clock.now()
+        if a.scratch.len() > 0 {
+            a.lives[li].win.panes[p].state.feed_deferred(a.scratch.view_of(), now, mut a.actions)
+            a.owner(li, pane)
+            if a.cfg.follow_output && a.lives[li].win.panes[p].state.term.viewport_offset() > 0 { a.lives[li].win.panes[p].state.term.scroll(.Bottom) }
+            if a.lives[li].win.panes[p].follow_command(now) is .Some((code, took)) {
+                let far = a.cfg.finish == .Always || (a.cfg.finish == .Unfocused && !a.watched(li, pane))
+                if far && took.to_f64() >= a.cfg.finish_after.to_f64() * 1.0e9 {
+                    let (head, body) = finish_words(code, took)
+                    a.post(li, head, body)
+                }
+            }
+            if a.lives[li].win.tabs.items[a.lives[li].win.tabs.selected].splits.contains(pane) { a.lives[li].dirty = true }
+        }
+        if a.wakes[w].idle_group <= 0i32 { a.wakes[w].idle_group = Tty.tcgetpgrp(a.wakes[w].fd) }
+        if pulse is .Ended { ended.push((li, pane, now - a.wakes[w].born)) }
+        // Still pouring: read on straight away instead of waiting to be woken.
+        else if a.scratch.len() >= FLOOD { more = true }
+        else {
+            a.wakes[w].fired = false
+            // If the host can't watch this shell any more, keep looking at it every turn.
+            if !a.wakes[w].wake.rearm() { a.wakes[w].fired = true }
+        }
+    }
+    for (li, pane, lived) in ended { a.shell_ended(mut conns, li, pane, lived) }
+    more
+}
+
+fn App.find_pane(a: App, pane: u64) -> Option<(u64, u64)> {
+    for li in 0..a.lives.len() { if a.lives[li].win.pane_index(pane) is .Some(p) { return .Some((li, p)) } }
+    .None
+}
+
+/// Closes the pane of a shell that has exited. One that died as soon as it started stays, so its message can be read.
+fn App.shell_ended(mut a: App, mut conns: Conns, li: u64, pane: u64, lived: u64) needs { Desk } {
+    if a.lives[li].closed { return }
+    let early = lived <= a.cfg.abnormal_ms * 1_000_000
+    let waits = a.lives[li].win.pane_index(pane) is .Some(q) && a.lives[li].win.panes[q].wait
+    if !early && !waits { a.close_pane(mut conns, li, pane); return }
+    for w in 0..a.wakes.len() { if a.wakes[w].pane == pane { a.wakes[w].fired = false } }
+    let status = conns.close_one(pane)
+    if status == .Exited(0u32) && !waits { a.close_pane(mut conns, li, pane); return }
+    if a.lives[li].win.pane_index(pane) is .Some(p) {
+        a.lives[li].win.panes[p].ended = true
+        let code = match status { .Exited(c) => c.to_i32(), _ => 1i32 }
+        let failed = early && code != 0i32
+        let filled = false
+        for r in 0..a.lives[li].win.panes[p].state.term.rows() { if !a.lives[li].win.panes[p].state.term.row_text(r).trim().is_empty() { filled = true } }
+        let what = if a.lives[li].win.panes[p].command.is_empty() { std.sys.Env.var("SHELL") ?? "/bin/zsh" } else { a.lives[li].win.panes[p].command.clone() }
+        let note = if failed { failure_note(what, lived, code, a.lives[li].win.panes[p].state.term.cols(), filled) } else { "\r\nProcess exited. Press any key to close the terminal.\u{1b}[?25l" }
+        a.lives[li].win.panes[p].state.feed_deferred(std.bytes.of_str(note), std.sys.Clock.now(), mut a.actions)
+        a.owner(li, pane)
+        a.lives[li].dirty = true
+    }
+}
+
+/// Does what panes asked for: bytes to shells, copies, links, titles, bells and notifications.
+fn App.answer(mut a: App, mut conns: Conns) needs { Desk } {
+    let list = std.mem.take(mut a.asked)
+    for (li, pane, action) in move list {
+        if li >= a.lives.len() || a.lives[li].closed { continue }
+        let index = a.lives[li].win.pane_index(pane)
+        match move action {
+            .SendBytes(b) => if !conns.send(pane, b.view_of()) && b.len() > 65_536 { a.tell(li, "The paste was not sent", "It is larger than the shell can take at once (4 MB).") }
+            .ResizePty { size, pixels } => conns.resize(pane, size, pixels)
+            .CopyText(s) => { let _ = a.lives[li].sh.clipboard_write(if a.cfg.trim_copies { trim_lines(s) } else { s }) }
+            .Selected(s) => {
+                let text = trim_lines(s)
+                if a.cfg.copy_on_select != .Kept { let _ = a.lives[li].sh.clipboard_write(text) }
+                if a.cfg.copy_on_select != .Clipboard { a.picked = move text }
+            }
+            .RequestPaste => a.paste(li)
+            // Links are found and followed here, not by the package.
+            .OpenLink(_) => {}
+            .Bell => a.ring(li, pane, true)
+            .TitleChanged(s) => if index is .Some(p) { a.lives[li].win.panes[p].title = s; a.lives[li].dirty = true }
+            .CwdChanged(uri) => {
+                // A shell on another machine reports folders too; those that don't exist here are skipped.
+                let folder = termview.strip_file_uri_cwd(uri)
+                if index is .Some(p) && folder.starts_with("/") && exists(folder) {
+                    a.lives[li].win.panes[p].cwd = folder
+                    a.lives[li].win.panes[p].told = true
+                    a.lives[li].dirty = true
+                }
+            }
+            .OscExt(e) => match e {
+                .Progress { state, progress } => if index is .Some(p) {
+                    a.lives[li].win.panes[p].progress = if state == .Hidden { .None } else { .Some((state, progress ?? 100u8)) }
+                    a.lives[li].dirty = true
+                }
+                .Clipboard { selection: which, data, .. } => a.program_clip(mut conns, li, pane, which, data)
+                .Notification { title, body } => a.notify(li, pane, title, body)
+                .KittyNotification { notification: n, .. } => if n.done && !n.encoding_base64 && !n.payload.is_empty() { a.notify(li, pane, "", n.payload) }
+                _ => {}
+            }
+            .TmuxControl(_) => {}
+        }
+    }
+}
+
+fn App.watched(a: App, li: u64, pane: u64) -> bool { a.lives[li].win.active && a.lives[li].win.focused() == pane }
+
+fn App.ring(mut a: App, li: u64, pane: u64, bell: bool) needs { Mac } {
+    if bell && a.cfg.bell.system && !a.headless { let _ = mac_do("beep") }
+    if bell && a.cfg.bell.audio && !a.cfg.bell_sound.is_empty() && !a.headless { Mac.sound(std.bytes.of_str(full_path(a.cfg.bell_sound, "", a.paths.home)), a.cfg.bell_volume.to_f64()) }
+    if bell && a.cfg.bell.attention && !a.headless && !mac_is(MAC_ACTIVE) { let _ = mac_do("bounce") }
+    if a.watched(li, pane) && !a.cfg.bell.border { return }
+    if a.lives[li].win.pane_index(pane) is .Some(p) {
+        a.lives[li].win.panes[p].bell = true
+        a.lives[li].dirty = true
+    }
+}
+
+fn App.notify(mut a: App, li: u64, pane: u64, title: str, body: str) needs { ui.desktop.Host, Mac, std.sys.Process } {
+    // Linux shows every notification, as desktops there expect, and the tab gets no mark for it.
+    if on_mac() {
+        if a.watched(li, pane) { return }
+        a.ring(li, pane, false)
+    }
+    if a.cfg.desktop_notifications { a.post(li, title, body) }
+}
+
+/// Shows a notification of the system.
+fn App.post(a: App, li: u64, title: str, body: str) needs { ui.desktop.Host, std.sys.Process } {
+    if a.headless { return }
+    let head = if title.is_empty() { a.lives[li].win.title() } else { title.clone() }
+    notify(head, body)
+}
+
+// The loop
+
+/// Fits the visible panes to their places.
+fn App.fit(mut a: App, li: u64) needs { std.sys.Clock } {
+    let panes: Vec<Placed> = []
+    let lines: Vec<Divider> = []
+    a.lives[li].win.layout(mut panes, mut lines)
+    // Dragging the sidebar would make programs redraw at every step, so their size waits for the end.
+    if a.lives[li].grab == .Edge { return }
+    for q in panes {
+        let .Some(p) = a.lives[li].win.pane_index(q.pane) else { continue }
+        let size = ui.Size { w: q.rect.w, h: q.rect.h }
+        if a.lives[li].win.panes[p].fitted == size { continue }
+        let old = a.lives[li].win.panes[p].state.term.size()
+        let first = a.lives[li].win.panes[p].fitted.w == 0.0
+        a.lives[li].win.panes[p].fitted = size
+        if a.cfg.pad_balance {
+            let m = padded(a.cfg, a.lives[li].win.panes[p].state.metrics, size.w, size.h)
+            let pt = a.lives[li].win.panes[p].font_pt
+            if m != a.lives[li].win.panes[p].state.metrics { a.lives[li].win.panes[p].state.set_metrics(m, pt) }
+        }
+        if a.cfg.size_note == .Always || (a.cfg.size_note == .AfterFirst && !first) {
+            let g = a.lives[li].win.panes[p].state.metrics.grid_for(size.w, size.h)
+            let text = "${g.cols} × ${g.rows}"
+            if first || g != old {
+                a.lives[li].win.panes[p].size_note = text
+                a.lives[li].win.panes[p].size_until = std.sys.Clock.now() + (a.cfg.size_note_seconds * 1000.0).to_u64() * 1_000_000
+            }
+        }
+        a.lives[li].win.panes[p].state.handle_input(.Resize { width_pt: q.rect.w, height_pt: q.rect.h }, std.sys.Clock.now(), mut a.actions)
+        a.owner(li, q.pane)
+    }
+}
+
+/// Draws window `li` if anything on it changed.
+fn App.show(mut a: App, li: u64) needs { ui.WindowHost, std.sys.Clock, Mac } {
+    if a.lives[li].closed || !a.lives[li].visible { return }
+    a.fit(li)
+    a.hang_art(li)
+    let panes: Vec<Placed> = []
+    let lines: Vec<Divider> = []
+    a.lives[li].win.layout(mut panes, mut lines)
+    let shown: Vec<u64> = []
+    for q in panes { if a.lives[li].win.pane_index(q.pane) is .Some(p) { shown.push(p) } }
+    for p in shown {
+        if a.lives[li].win.panes[p].state.has_pending_snapshot() { a.lives[li].win.panes[p].state.flush_snapshot() }
+        tint_rows(mut a.lives[li].win.panes[p].state, a.cfg)
+        if a.lives[li].win.panes[p].state.has_pending_media_sync() { a.lives[li].win.panes[p].state.sync_gpu_media(mut a.lives[li].sh) }
+        if a.lives[li].win.panes[p].state.dirty {
+            a.lives[li].win.panes[p].state.dirty = false
+            a.lives[li].dirty = true
+        }
+    }
+    let now = std.sys.Clock.now()
+    a.lives[li].win.veil = a.cfg.veil
+    a.lives[li].win.veil_share = a.cfg.dim_unfocused
+    a.lives[li].win.note_at = a.cfg.size_note_at.clone()
+    a.lives[li].win.bell_border = a.cfg.bell.border
+    let pending = if a.lives[li].win.active { a.keys.label() } else { "" }
+    if pending != a.lives[li].win.pending { a.lives[li].win.pending = pending; a.lives[li].dirty = true }
+    a.lives[li].win.spin = (now / 1_000_000 % 1250).to_f32() / 1250.0
+    for p in shown {
+        if a.lives[li].win.panes[p].size_until != 0 && now >= a.lives[li].win.panes[p].size_until { a.lives[li].win.panes[p].size_until = 0; a.lives[li].win.panes[p].size_note = ""; a.lives[li].dirty = true }
+        if a.lives[li].win.panes[p].progress is .Some((state, _)) && state == .Indeterminate && now - a.lives[li].spun_at >= 33_000_000 { a.lives[li].spun_at = now; a.lives[li].dirty = true }
+    }
+    let title = if !a.cfg.fixed_title.is_empty() { a.cfg.fixed_title.clone() } else { a.lives[li].win.full_title() }
+    if a.cfg.bell.title && !a.lives[li].win.tabs.items.is_empty() && a.lives[li].win.tab_bell(a.lives[li].win.tabs.selected) { title = "🔔 $title" }
+    if title != a.lives[li].title {
+        let _ = a.lives[li].sh.set_title(title)
+        a.lives[li].title = title
+    }
+    a.fade_tabs(li, now)
+    if a.lives[li].dirty { a.lives[li].scene.invalidate() }
+    if !a.lives[li].dirty && !a.lives[li].scene.wants_frame() && !a.lives[li].sh.has_pending_submit() { return }
+    a.lives[li].dirty = false
+    let kind = a.lives[li].step()
+    if !(kind is .Idle) || a.lives[li].sh.has_pending_submit() {
+        let more = a.lives[li].scene.wants_frame()
+        let _ = a.lives[li].sh.present(mut a.lives[li].scene, kind, more)
+        if !a.lives[li].sh.has_pending_submit() { for p in shown { a.lives[li].win.panes[p].state.mark_presented() } }
+    }
+    let _ = a.lives[li].sh.flush_a11y()
+    a.follow_tab(li)
+    a.place_ime(li, panes)
+}
+
+/// Moves every tab a step towards its selected and hovered look; the whole way takes 120 ms.
+fn App.fade_tabs(mut a: App, li: u64, now: u64) {
+    let step = std.num.min(now - a.lives[li].faded_at, 50_000_000).to_f32() / 120_000_000.0
+    a.lives[li].faded_at = now
+    let old = std.mem.take(mut a.lives[li].win.fades)
+    let still = a.lives[li].win.dragging is .Some(_)
+    for i in 0..a.lives[li].win.tabs.items.len() {
+        let id = a.lives[li].win.tabs.items[i].id
+        let want = Fade { tab: id, chosen: if i == a.lives[li].win.tabs.selected { 1.0 } else { 0.0 }, hover: if !still && a.lives[li].win.hot_tab == id { 1.0 } else { 0.0 } }
+        let next = want
+        for f in old { if f.tab == id { next = Fade { tab: id, chosen: toward(f.chosen, want.chosen, step), hover: toward(f.hover, want.hover, step) }; if next != f { a.lives[li].dirty = true } } }
+        a.lives[li].win.fades.push(next)
+    }
+}
+
+fn toward(from: f32, to: f32, step: f32) -> f32 { if from < to { std.num.min(from + step, to) } else { std.num.max(from - step, to) } }
+
+/// Whether a tab is still on its way.
+fn Win.fading(w: Win) -> bool {
+    for f in w.fades { if f.chosen > 0.0 && f.chosen < 1.0 || f.hover > 0.0 && f.hover < 1.0 { return true } }
+    false
+}
+
+/// Tells the input method where the caret is.
+fn App.place_ime(mut a: App, li: u64, panes: [Placed]) needs { ui.WindowHost, Mac } {
+    let next = ui.ImeCursor.inactive()
+    // Without a caret the window library hands Option chords over as keys, not as the characters they make.
+    let chords = a.lives[li].win.modal is .None && !a.seeking(li) && a.option_is_alt()
+    let focus = a.lives[li].win.focused()
+    if !(a.lives[li].win.modal is .None) {
+        next = ui.ImeCursor.at(ui.Rect.new(a.lives[li].win.w / 2.0, a.lives[li].win.h * 0.2, 2.0, 18.0), 0u32, 0u32)
+    } else {
+        for q in panes {
+            if q.pane != focus || chords { continue }
+            let .Some(p) = a.lives[li].win.pane_index(focus) else { continue }
+            let m = a.lives[li].win.panes[p].state.metrics
+            let (row, col): (u64, u64) = match a.lives[li].win.panes[p].state.snap.cursor { .Visible { row, col, .. } => (row, col), _ => (0, 0) }
+            next = ui.ImeCursor.at(ui.Rect.new(q.rect.x + m.pad_x + col.to_f32() * m.cell_w, q.rect.y + m.pad_y + row.to_f32() * m.cell_h, m.cell_w, m.cell_h), 0u32, 0u32)
+        }
+    }
+    if a.lives[li].ime != .Some(next) && a.lives[li].sh.set_ime_cursor(next) { a.lives[li].ime = .Some(next) }
+}
+
+/// How long the loop may sleep, in milliseconds.
+fn App.sleep_for(a: App) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // With several windows only the first one's queue ends a wait, so waits are kept short.
+    let best: u64 = if a.lives.len() > 1 { 16 } else { 1000 }
+    for l in a.lives {
+        if l.hides_at != 0 { best = std.num.min(best, until(l.hides_at, now)) }
+        if !l.visible { continue }
+        if l.dirty || l.sh.has_pending_submit() { return 0 }
+        if l.scene.wants_frame_now() { best = std.num.min(best, 8) }
+        if l.win.fading() { best = std.num.min(best, 8) }
+        if l.hover.left != 0 { best = std.num.min(best, until(l.hover.left + LEAVE_NS, now)) }
+        if !l.hover.spent && (l.hover.tab != 0 || !l.hover.text.is_empty()) && l.win.card is .None && l.win.tip is .None { best = std.num.min(best, until(l.hover.since + HOVER_NS, now)) }
+        if l.scene.next_deadline_ns() is .Some(at) { best = std.num.min(best, until(at, now)) }
+        for p in l.win.panes {
+            if p.glides() != 0 { best = std.num.min(best, until(p.mouse.glided + GLIDE_NS, now)) }
+            if p.size_until != 0 { best = std.num.min(best, until(p.size_until, now)) }
+            if p.progress is .Some((state, _)) && state == .Indeterminate && !l.win.tabs.items.is_empty() && l.win.tabs.items[l.win.tabs.selected].splits.contains(p.id) { best = std.num.min(best, 33) }
+        }
+        for p in l.win.panes { if p.state.next_tick_deadline_ns(now) is .Some(at) { best = std.num.min(best, until(at, now)) } }
+    }
+    if a.shared.update is .Downloading { .. } { best = std.num.min(best, 250) }
+    // Only macOS wakes the wait when a worker is done.
+    if termview.HostPlatform.current() != .MacOs { best = std.num.min(best, 50) }
+    if a.unsent { best = std.num.min(best, 4) }
+    for w in a.wakes { if w.fired { best = std.num.min(best, 15) } }
+    best
+}
+
+fn until(at: u64, now: u64) -> u64 { if at <= now { 1 } else { (at - now) / 1_000_000 + 1 } }
+
+/// One turn: wait for something to happen, handle it, draw.
+pub fn App.turn(mut a: App, mut conns: Conns, mut buf: Vec<ui.engine.HostEvent>, wait: u64, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, replies: std.sync.Channel<str>) needs { Desk } {
+    let n_windows = a.lives.len()
+    for li in 0..n_windows {
+        if li >= a.lives.len() || !a.lives[li].sh.is_open() { continue }
+        let n = a.lives[li].sh.poll_window(if li == 0 { wait } else { 0 }, mut buf.items.slice_mut(0, buf.len()), mut a.lives[li].scene, ui.OutlineText {})
+        // Handled one window at a time: text staged by the input method belongs to the event being handled.
+        for i in 0..n { a.event(mut conns, li, buf[i]) }
+    }
+    a.hear(mut conns)
+    let more = a.read_shells(mut conns)
+    let now = std.sys.Clock.now()
+    a.glide(now)
+    for li in 0..a.lives.len() {
+        for p in 0..a.lives[li].win.panes.len() {
+            if a.lives[li].win.panes[p].state.next_tick_deadline_ns(now) is .Some(at) && at <= now {
+                a.lives[li].win.panes[p].state.tick(now, mut a.actions)
+                a.owner(li, a.lives[li].win.panes[p].id)
+            }
+        }
+        while !a.lives[li].win.queue.is_empty() {
+            let queue = std.mem.take(mut a.lives[li].win.queue)
+            for m in move queue { a.apply(mut conns, li, m) }
+        }
+        if !a.lives[li].closed && a.lives[li].visible { a.rest(li, now) }
+        if a.lives[li].hides_at != 0 && now >= a.lives[li].hides_at { a.lives[li].hides_at = 0; a.lives[li].sh.set_visible(false) }
+    }
+    for text in move std.mem.take(mut a.run_later) { if parse_action(text) is .Some(x) && !a.lives.is_empty() { a.act(mut conns, a.main_window(), x) } }
+    a.answer(mut conns)
+    a.unsent = conns.flush()
+    a.swap_work(mut conns, jobs, done, replies)
+    if now - a.polled_at >= 250_000_000 {
+        a.polled_at = now
+        a.poll(now)
+        a.watch_download()
+        a.guard()
+        if a.menus_at < 2 { a.menus_at = now; a.tell_mac() }
+    }
+    if now - a.branches_at > 2_000_000_000 { a.look_again(now) }
+    if a.stale { a.stale = false; a.publish() }
+    for li in 0..a.lives.len() { a.show(li) }
+    a.answer(mut conns)
+    a.reap()
+    if more { for i in 0..a.wakes.len() { if a.wakes[i].fired && !a.lives.is_empty() { a.hurry = true } } }
+}
+
+/// Hands new work to the workers and files what they have finished.
+fn App.swap_work(mut a: App, mut conns: Conns, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, replies: std.sync.Channel<str>) needs { Desk } {
+    loop {
+        match move done.try_recv() {
+            .Ok(d) => {
+                if d is .Asked { line } {
+                    let answer = a.serve(mut conns, std.json.Cursor.new(std.bytes.of_str(line)))
+                    if replies.send(answer).is_err() { return }
+                    continue
+                }
+                if d is .Picked { after, path } {
+                    if path is .Some(p) { a.paths_in.push((after.clone(), p.clone())) }
+                    continue
+                }
+                let trees = match d { .Repo { .. } | .Repos { .. } | .TreeMade { .. } | .TreeDone { .. } => true, _ => false }
+                if trees { if a.tree_answer(d) is .Some((li, path)) { a.new_tab(mut conns, li, Begin { cwd: path }) } } else { a.took(d) }
+            }
+            .Err(_) => break
+        }
+    }
+    for (after, path) in move std.mem.take(mut a.paths_in) { a.use_path(mut conns, after, path) }
+    if !on_mac() && !a.asked_keys.is_empty() {
+        loop {
+            let id = Linux.pressed()
+            if id == 0i32 { break }
+            a.hotkey(mut conns, a.main_window(), id)
+        }
+    }
+    if a.swap_soon { a.swap_soon = false; a.restart(a.main_window()) }
+    for j in move std.mem.take(mut a.todo) {
+        // Unbounded, so this only fails once the app is closing.
+        if jobs.send(move j).is_err() { return }
+    }
+}
+
+/// Every two seconds: the dock badge, the time in the panels, and saving.
+fn App.look_again(mut a: App, now: u64) needs { std.sys.Fs, ui.desktop.Host, Mac } {
+    a.branches_at = now
+    let bells: u64 = 0
+    for l in a.lives { for p in l.win.panes { if p.bell { bells += 1 } } }
+    for l in a.lives { if l.win.modal is .Quota(_) { a.stale = true } }
+    if bells != a.badge && !a.headless {
+        a.badge = bells
+        let _ = try ui.desktop.set_dock_badge(if bells == 0 { Option<str>.None } else { .Some("${bells}") })
+    }
+    a.note_places()
+    a.save()
+}
+
+/// Lets go of closed windows. The last one ends the app, or stays hidden to keep the menus and Finder's
+/// requests working.
+fn App.reap(mut a: App) needs { ui.WindowHost } {
+    let open: u64 = 0
+    for l in a.lives { if !l.closed && !l.win.quick { open += 1 } }
+    if open == 0 && (a.cfg.quit_after_last || a.headless) { a.quit = true }
+    let i: u64 = 0
+    while i < a.lives.len() {
+        if !a.lives[i].closed { i += 1; continue }
+        if a.lives.len() == 1 && !a.quit {
+            if a.lives[i].visible { a.lives[i].visible = false; a.lives[i].sh.set_visible(false) }
+            return
+        }
+        a.lives[i].scene.close()
+        a.lives[i].sh.close()
+        let _ = a.lives.try_remove(i)
+        // Window numbers have moved, so requests that still name them are dropped.
+        a.asked.clear()
+    }
+}
+
+/// Runs until the user quits.
+pub fn App.run(mut a: App, mut conns: Conns, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, replies: std.sync.Channel<str>) needs { Desk } {
+    let buf = Vec.filled<ui.engine.HostEvent>(256, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    while !a.quit {
+        let wait = if a.hurry { 0 } else { a.sleep_for() }
+        a.hurry = false
+        a.turn(mut conns, mut buf, wait, jobs, done, replies)
+    }
+}
+
+/// Saves, then closes every window that is left.
+pub fn App.finish(mut a: App) needs { ui.WindowHost, std.sys.Fs, Mac } {
+    a.note_places()
+    a.save()
+    if !a.headless { let _ = Mac.secure(0i32) }
+    for i in 0..a.wakes.len() { a.wakes[i].wake.close() }
+    for i in 0..a.lives.len() {
+        a.lives[i].scene.close()
+        a.lives[i].sh.close()
+    }
+}

@@ -1,0 +1,49 @@
+namespace bungur
+
+test "a command line is split unless a shell must read it" {
+    assert argv_of("bash --norc -l") == ["bash", "--norc", "-l"]
+    assert argv_of("direct: nvim a b ") == ["nvim", "a", "b"]
+    assert argv_of("shell:fish -l") == ["fish", "-l"]
+    assert argv_of("'my shell' \"a \\\" b\" c\\ d") == ["my shell", "a \" b", "c d"]
+    assert argv_of("FOO=1 zsh") == ["/bin/sh", "-c", "exec FOO=1 zsh"]
+    assert argv_of("ls | less") == ["/bin/sh", "-c", "exec ls | less"]
+    assert argv_of("echo $$HOME") == ["/bin/sh", "-c", "exec echo $$HOME"]
+    assert argv_of("  ").is_empty()
+    assert shown_command("direct: nvim a") == "nvim a"
+}
+
+test "the start folder follows the setting then the place bungur runs in" {
+    assert start_folder("", "/Users/me", "/") == "/Users/me"
+    assert start_folder("", "/Users/me", "/work/proj") == "/work/proj"
+    assert start_folder("home", "/Users/me", "/work/proj") == "/Users/me"
+    assert start_folder("inherit", "/Users/me", "/") == "/"
+    assert start_folder("~/src", "/Users/me", "/work") == "/Users/me/src"
+    assert start_folder("/opt", "/Users/me", "/work") == "/opt"
+}
+
+test "features are named in order and the cursor says whether it blinks" {
+    let all = ShellFeatures { cursor: true, sudo: true, title: true, ssh_env: true, ssh_terminfo: true, path: true }
+    assert all.names(true) == "cursor:blink,path,ssh-env,ssh-terminfo,sudo,title"
+    assert ShellFeatures {}.names(false) == "cursor:steady,path,title"
+}
+
+test "Bungur's folder joins the path once" {
+    assert with_folder("/usr/bin", "/App") == "/usr/bin:/App"
+    assert with_folder("/App:/usr/bin", "/App") == "/App:/usr/bin"
+    assert with_folder("", "/App") == "/App"
+}
+
+test "bash keeps its arguments except those about startup files" {
+    let .Some((args, env)) = bash_args(["-l", "--norc", "--rcfile", "/x", "-i", "--", "--norc"]) else { assert false; return }
+    assert args == ["-i", "--", "--norc"]
+    assert env.len() == 3 && env[2].1 == "/x"
+    assert bash_args(["-lc", "ls"]) is .None
+    assert bash_args(["--posix"]) is .None
+}
+
+test "shells are known by name" {
+    assert shell_of("/opt/homebrew/bin/fish") == Shell.Fish
+    assert shell_of("nu") == Shell.Nushell
+    assert shell_of("sh") == Shell.None
+    assert shell_named("maybe") is .None
+}

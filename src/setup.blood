@@ -1,0 +1,138 @@
+/// Where bungur keeps its files, how it reads its config, and what a new shell starts with.
+namespace bungur
+
+/// `extra` is the file given with `--config`.
+pub struct Paths { pub home: str, pub data: str, pub themes: str, pub bin: str = "", pub config: str = "", pub extra: str = "" }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// Writes `text` whole or not at all.
+pub fn write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let dir = std.path.parent(path) catch { NotFound => "/" }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `data` overrides the folder for saved windows and bungur's own config.
+pub fn find_paths(data: str) -> Paths needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let exe = std.os.self_path() ?? ""
+    let dir = std.path.parent(exe) catch { NotFound => "." }
+    let bundled = std.path.normalize("$dir/../Resources/themes.txt")
+    let shared = std.path.normalize("$dir/../share/bungur/themes.txt")
+    Paths {
+        bin: dir.clone()
+        data: if !data.is_empty() { data.clone() } else if on_mac() { "$home/Library/Application Support/com.adetxt.bungur" } else { "$home/.local/share/com.adetxt.bungur" }
+        config: if config.starts_with("/") { config } else { "$home/.config" }
+        // A build run from the source folder finds the pack in `assets`.
+        themes: if exists(bundled) { bundled } else if exists(shared) { shared } else { std.path.normalize("$dir/../assets/themes.txt") }
+        home
+    }
+}
+
+/// The config files read at start, later ones winning. Angelly's come first so that its settings carry over.
+pub fn config_files(p: Paths) -> Vec<str> {
+    let config = if p.config.is_empty() { "${p.home}/.config" } else { p.config.clone() }
+    [
+        "$config/ghostty/config"
+        "$config/ghostty/config.ghostty"
+        "${p.home}/Library/Application Support/com.adetxt.angelly/config"
+        "${p.home}/Library/Application Support/com.adetxt.angelly/config.ghostty"
+        "${p.data}/config"
+    ]
+}
+
+/// Reads every config file, the files they include, and the theme they name.
+pub fn load_config(p: Paths, pack: str) -> Config needs { std.sys.Fs } {
+    let files = config_files(p)
+    if !p.extra.is_empty() { files.push(p.extra.clone()) }
+    read_config(p, pack, files)
+}
+
+/// The files that `config-file` lines name, waiting to be read.
+struct Includes { pub paths: Vec<(str, bool)> = [], pub next: u64 = 0 }
+
+/// Adds the lines of `text`, which came from `file`, and notes what it includes.
+fn Includes.read(mut q: Includes, p: Paths, text: str, file: str, mut lines: Vec<Setting>) {
+    let base = std.path.parent(file) catch { NotFound => "/" }
+    for s in settings_of(text, file) {
+        lines.push(s.clone())
+        if s.key != "config-file" { continue }
+        let name = s.value.clone() ?? continue
+        if name.is_empty() { while q.paths.len() > q.next { let _ = q.paths.pop() catch { NotFound => ("", false) } }; continue }
+        let optional = name.starts_with("?")
+        if optional { name = name[1..name.len()].clone() }
+        name = unquoted(name)
+        if !name.is_empty() { q.paths.push((full_path(name, base, p.home), optional)) }
+    }
+}
+
+/// Reads `files` in order. Included files come after all of them, each at most once.
+pub fn read_config(p: Paths, pack: str, files: [str]) -> Config needs { std.sys.Fs } {
+    let c = Config.fresh()
+    let lines: Vec<Setting> = []
+    let q = Includes {}
+    for f in files { if read_file(f) is .Some(text) { q.read(p, text, f, mut lines) } }
+    let seen: Set<str> = Set.new()
+    while q.next < q.paths.len() {
+        let (path, optional) = q.paths[q.next].clone()
+        q.next += 1
+        if !seen.insert(std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }) { c.problems.push("config-file $path: cycle detected"); continue }
+        match read_file(path) {
+            .Some(text) => q.read(p, text, path, mut lines)
+            .None => if !optional || exists(path) { c.problems.push("config-file $path: can't be read") }
+        }
+    }
+    // The theme lies under everything the files say, wherever they name it.
+    let named: Option<str> = .Some("Angelly Dark")
+    for s in lines { if s.key == "theme" && s.value is .Some(v) { if v.is_empty() { named = .None } else if theme_name(v) is .Some(n) { named = .Some(n) } } }
+    if named is .None { c.colors = Colors.plain() }
+    if named is .Some(name) {
+        match theme_text(p, pack, name) {
+            .Some(text) => {
+                c.colors = Colors.plain()
+                let under: Vec<Setting> = []
+                for s in settings_of(text, "") { if s.key != "theme" && s.key != "config-file" { under.push(s.clone()) } }
+                for s in lines { under.push(s.clone()) }
+                lines = under
+                c.theme = name
+            }
+            // Without the theme file, the built-in colours are the same as the first theme's.
+            .None => if name != "Angelly Dark" { c.colors = Colors.plain(); c.problems.push("theme \"$name\" not found") }
+        }
+    }
+    c.take(lines)
+    c
+}
+
+/// `name` made absolute: `~` is the home folder and anything relative starts at `base`.
+pub fn full_path(name: str, base: str, home: str) -> str {
+    if name == "~" { return home.clone() }
+    if name.starts_with("~/") { return "$home${name[1..name.len()]}" }
+    if name.starts_with("/") { name.clone() } else { std.path.join(base, name) }
+}
+
+fn theme_text(p: Paths, pack: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.starts_with("/") || name.starts_with("~/") { return read_file(full_path(name, "/", p.home)) }
+    if !name.contains("/") {
+        for dir in ["${p.data}/themes", "${if p.config.is_empty() { "${p.home}/.config" } else { p.config.clone() }}/ghostty/themes"] { if read_file("$dir/$name") is .Some(t) { return .Some(t) } }
+    }
+    find_theme(pack, name)
+}
+
+/// `text` with `key` set to `value`: the last line for `key` is replaced, or a line is added.
+pub fn with_setting(text: str, key: str, value: str) -> str {
+    let lines = text.lines()
+    let last: Option<u64> = .None
+    for i in 0..lines.len() { for (k, _) in config_pairs(lines[i]) { if k == key { last = .Some(i) } } }
+    if last is .Some(i) { lines[i] = "$key = $value" } else { lines.push("$key = $value") }
+    "${std.text.join(lines, "\n")}\n"
+}

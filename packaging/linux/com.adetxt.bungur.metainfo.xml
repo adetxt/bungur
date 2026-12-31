@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.adetxt.bungur</id>
+  <name>Bungur</name>
+  <summary>A fast, native terminal emulator</summary>
+  <description>
+    <p>Bungur is a terminal with a tab sidebar, tab groups, splits and Git worktrees. It reads Ghostty's config format.</p>
+  </description>
+  <url type="homepage">https://github.com/adetxt/bungur</url>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <launchable type="desktop-id">com.adetxt.bungur.desktop</launchable>
+  <provides>
+    <binary>bungur</binary>
+  </provides>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+</component>

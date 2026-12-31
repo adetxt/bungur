@@ -1,0 +1,588 @@
+/// The window's own parts around the terminal: title bar, sidebar, tab bar, footer, tab card, tooltip and the
+/// update button.
+namespace bungur
+
+/// Where the title bar's own controls start, clear of the window buttons.
+const LEAD: f32 = 78.0
+const CONTEXT_X: f32 = 120.0
+
+fn top_id(name: str) -> ui.Id { ui.key("window").child(name) }
+
+/// The new-tab button in the place it is shown.
+pub fn plus_id(w: Win) -> ui.Id { if w.top() == 0.0 && w.side() > 0.0 { top_id("sidebar").child("lines").child("head").child("plus") } else if w.plus_on_top() { top_id("title").child("lead").child("plus") } else { top_id("tabbar").child("bar").child("plus") } }
+
+pub fn Win.plus_on_top(w: Win) -> bool { w.side() > 0.0 || w.shared.plus_in_title || !w.has_tabbar() }
+
+/// Where the sidebar or the tab bar keeps its lines.
+pub fn list_id(w: Win) -> ui.Id { if w.side() > 0.0 { top_id("sidebar").child("lines").child("tabs") } else { top_id("tabbar").child("bar").child("clip").child("tabs") } }
+
+pub fn row_id(w: Win, r: Row) -> ui.Id {
+    match r {
+        .Item { tab } => list_id(w).child("tab").index(w.tabs.items[tab].id)
+        .Header { first, .. } => list_id(w).child("group").index(w.tabs.items[first].id)
+    }
+}
+
+/// The git state of the folder the focused pane of tab `i` is in.
+pub fn Win.folder_of(w: Win, i: u64) -> Option<Folder> {
+    let p = w.pane_index(w.tabs.items[i].focus)?
+    w.shared.folder(w.panes[p].cwd)
+}
+
+/// Shortens the middle of `text` to at most `most` characters.
+pub fn middle(text: str, most: u64) -> str {
+    let all: Vec<std.text.Char> = []
+    for c in text.chars() { all.push(c) }
+    if all.len() <= most || most < 3 { return text.clone() }
+    let tail = (most - 1) / 2
+    let out = ""
+    for i in 0..most - 1 - tail { std.text.push_char(mut out, all[i]) }
+    out.push("…")
+    for i in all.len() - tail..all.len() { std.text.push_char(mut out, all[i]) }
+    out
+}
+
+/// The text colour, `a` strong, over the sidebar. Mixed here because the window library blends in linear light.
+fn tint(l: Look, a: f32) -> ui.Color { ui.Color.mix_srgb(l.side, l.ink, a) }
+
+fn icon_button(l: Look, key: str, symbol: str, label: str, size: f32, pt_size: f32, move msg: Msg, mut v: ui.View<Msg>) {
+    let skin = v.style(ui.Style { hover_bg: .Some(tint(l, 0.08)), radius: 6.0 })
+    v.row(key, ui.Box { w: pt(size), h: pt(size), align: .Center, justify: .Center, style: skin }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        sym(mut v, "icon", symbol, size, pt_size, 0u8, .Color { color: l.quiet })
+    }
+}
+
+fn draw_title(w: Win, l: Look, mut v: ui.View<Msg>) {
+    let side = w.side()
+    let lead = if w.system_title || !on_mac() { 8.0 } else { LEAD }
+    if w.title_tabs { return }
+    let x = if side > 0.0 { side + 12.0 } else { CONTEXT_X + (if w.shared.plus_in_title { 34.0 } else { 0.0 }) }
+    let room = w.w - 64.0 - x
+    v.stack("title", ui.Box { w: .Fill, h: pt(TITLE_H) }) { mut v =>
+        if room >= 24.0 && !w.tabs.items.is_empty() { draw_context(w, l, x, room, mut v) }
+        v.row("lead", ui.Box { w: .Hug, h: pt(TITLE_H), align: .Center, pad: ui.Insets { left: lead + 7.0 } }) { mut v =>
+            icon_button(l, "toggle", "sidebar.left", if side > 0.0 { "Hide Tab Sidebar" } else { "Show Tab Sidebar" }, 20.0, 12.5, Msg.Do(.ToggleSidebar), mut v)
+            v.rect("space", ui.Box.fixed(7.0, 1.0))
+            if w.plus_on_top() && (side > 0.0 || w.shared.plus_in_title) { icon_button(l, "plus", "plus", "New Tab or Worktree", 24.0, 12.0, Msg.PlusMenu, mut v) }
+        }
+        if room < 24.0 || w.tabs.items.is_empty() { return }
+        v.row("trail", ui.Box { w: .Fill, h: pt(TITLE_H), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { right: 12.0 } }) { mut v =>
+            if w.tabs.items[w.tabs.selected].zoomed {
+                v.row("unzoom", ui.Box { w: pt(20.0), h: pt(20.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(Msg.Do(.Zoom))
+                    v.describe_click_label("Reset Zoom")
+                    sym(mut v, "icon", "arrow.down.right.and.arrow.up.left", 20.0, 11.0, 1u8, .Color { color: l.accent })
+                }
+            }
+            if w.focus_folder().is_some() { draw_opener(w, l, mut v) }
+        }
+    }
+}
+
+/// The folder of the pane with the keys.
+pub fn Win.focus_folder(w: Win) -> Option<str> {
+    let p = w.pane_index(w.focused())?
+    if w.panes[p].cwd.is_empty() { .None } else { .Some(w.panes[p].cwd.clone()) }
+}
+
+pub fn Shared.opener_name(s: Shared) -> str { if s.opener is .Some(x) { x.name.clone() } else { "Application" } }
+
+fn draw_opener(w: Win, l: Look, mut v: ui.View<Msg>) {
+    let line = ui.Color.mix_srgb(l.bg, l.quiet, 0.4)
+    let shell = v.style(ui.Style { border_w: 1.0, border: .Some(line), radius: 5.0 })
+    let hover = v.style(ui.Style { hover_bg: .Some(tint(l, 0.08)), radius: 4.0 })
+    v.row("opener", ui.Box { w: pt(52.0), h: pt(24.0), align: .Center, style: shell }) { mut v =>
+        v.row("open", ui.Box { w: pt(28.0), h: pt(22.0), align: .Center, justify: .Center, style: hover }) { mut v =>
+            v.on_click(Msg.OpenHere)
+            v.describe_click_label("Open in ${w.shared.opener_name()}")
+            match w.shared.opener {
+                .Some(x) => v.icon("icon", x.path, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+                .None => sym(mut v, "icon", "square", 16.0, 12.0, 0u8, .Color { color: l.quiet })
+            }
+        }
+        v.rect("line", ui.Box.fixed(1.0, 22.0).with_style(v.style(ui.Style { bg: .Some(line) })))
+        v.row("more", ui.Box { w: .Fill, h: pt(22.0), align: .Center, justify: .Center, style: hover }) { mut v =>
+            v.on_click(Msg.AppMenu)
+            v.describe_click_label("Open With")
+            sym(mut v, "icon", "chevron.down", 10.0, 7.5, 2u8, .Color { color: l.quiet })
+        }
+    }
+}
+
+fn mark_image(w: Win, l: Look, m: Mark, size: f32, mut v: ui.View<Msg>) {
+    if w.picture(m.art(l.dark)) is .Some(id) { v.image("mark", ui.Size { w: size, h: size }, id) } else { sym(mut v, "mark", "arrow.triangle.branch", size, size * 0.7, 0u8, .Color { color: l.quiet }) }
+}
+
+fn draw_counts(l: Look, lines: (u64, u64), size: f32, gap: f32, mut v: ui.View<Msg>) {
+    v.row("counts", ui.Box { w: .Hug, h: .Hug, gap, align: .Center }) { mut v =>
+        v.text("added", "+${lines.0}", words(mut v, l.green, size, ui.FACE_REGULAR))
+        v.text("removed", "-${lines.1}", words(mut v, l.red, size, ui.FACE_REGULAR))
+    }
+}
+
+/// Owner, folder, branch and changes of the terminal with the keys.
+fn draw_context(w: Win, l: Look, x: f32, room: f32, mut v: ui.View<Msg>) {
+    let found = w.folder_of(w.tabs.selected)
+    let status: Option<GitStatus> = if found is .Some(f) { f.status } else { .None }
+    let name = if status is .Some(s) { base_name(s.root) } else if w.focus_folder() is .Some(d) { base_name(d) } else { "Terminal" }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("context", at(x, 0.0)) { mut v =>
+        v.row("text", ui.Box { w: .Hug, h: pt(TITLE_H), max_w: room, gap: 8.0, align: .Center, style: clip }) { mut v =>
+            if status is .Some(s) && !s.owner.is_empty() {
+                if w.picture("owner:${s.owner}") is .Some(id) { v.image_styled("owner", ui.Size { w: 16.0, h: 16.0 }, id, v.style(ui.Style { radius: 3.0 })) } else { sym(mut v, "owner", "folder", 14.0, 11.0, 0u8, .Color { color: l.quiet }) }
+            }
+            // A character is about 6.4 points wide here; the rest of the line needs some of the room.
+            let most = std.num.max((room * 0.45 / 6.4).to_u64(), 8)
+            v.text("name", middle(name, most), words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
+            if status is .Some(s) {
+                mark_image(w, l, s.mark(), 16.0, mut v)
+                v.text("branch", "[${middle(s.name(), most)}]", words(mut v, l.quiet, 12.0, ui.FACE_REGULAR))
+                match s.lines {
+                    .Some(n) => if n.0 > 0 || n.1 > 0 { draw_counts(l, n, 12.0, 6.0, mut v) }
+                    .None => v.text("unknown", "Changes unavailable", words(mut v, l.quiet, 12.0, ui.FACE_REGULAR))
+                }
+            }
+        }
+    }
+}
+
+/// The full description behind the title bar's short one.
+pub fn Win.context_text(w: Win) -> str {
+    if !w.tabs.items.is_empty() && w.folder_of(w.tabs.selected) is .Some(f) && f.status is .Some(s) { return s.detail() }
+    w.focus_folder() ?? "Working directory unavailable"
+}
+
+fn draw_sidebar(w: Win, l: Look, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { bg: .Some(l.side) })
+    let edge = v.style(ui.Style { bg: .Some(l.line) })
+    v.row("sidebar", ui.Box { w: pt(w.sidebar_w), h: .Fill, style: back }) { mut v =>
+        v.col("lines", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: w.top() } }) { mut v =>
+            // Without a title bar the sidebar has the new-tab button itself.
+            if w.top() == 0.0 { v.row("head", ui.Box { w: .Fill, h: pt(TITLE_H), align: .Center, justify: .End, pad: ui.Insets { left: 8.0, right: 10.0 } }) { mut v => icon_button(l, "plus", "plus", "New Tab or Worktree", 24.0, 12.0, Msg.PlusMenu, mut v) } }
+            v.scroll("tabs", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, right: 7.0, bottom: 8.0 } }) { mut v =>
+                for r in w.tabs.rows() {
+                    match r {
+                        .Header { group, first, count } => draw_group(w, l, group, first, count, mut v)
+                        .Item { tab } => draw_tab(w, l, tab, mut v)
+                    }
+                }
+            }
+            draw_footer(w, l, mut v)
+        }
+        v.rect("edge", ui.Box { w: pt(1.0), h: .Fill, style: edge })
+    }
+}
+
+fn Win.drop_on(w: Win, r: Row) -> Option<Drop> {
+    let .Some(d) = w.drop else { return .None }
+    if d.row == .Some(r) { .Some(d.drop) } else { .None }
+}
+
+fn draw_group(w: Win, l: Look, g: u64, first: u64, count: u64, mut v: ui.View<Msg>) {
+    let id = w.tabs.groups[g].id
+    let shut = w.tabs.groups[g].collapsed
+    let holds = shut && w.tabs.selected >= first && w.tabs.selected < first + count
+    let into = w.drop_on(Row.Header { group: g, first, count }) is .Some(d) && d.into
+    let skin = v.style(ui.Style { bg: if into { .Some(ui.Color.mix_srgb(l.side, l.accent, 0.25)) } else if holds { .Some(tint(l, 0.12)) } else { .None }, hover_bg: .Some(tint(l, if into { 0.18 } else if holds { 0.12 } else { 0.06 })), radius: 8.0 })
+    v.row_at("group", w.tabs.items[first].id, ui.Box { w: .Fill, h: pt(HEADER_H), align: .Center, gap: 6.0, style: skin, pad: ui.Insets { left: 6.0, right: 8.0 } }) { mut v =>
+        let run = w.tabs.items[first].id
+        v.on_drag({ e => .Some(Msg.GroupPress { group: id, first: run, drag: e }) })
+        v.on_right_click(Msg.GroupMenu(id))
+        v.describe_click_label(if shut { "Expand Group" } else { "Collapse Group" })
+        sym(mut v, "chevron", if shut { "chevron.right" } else { "chevron.down" }, 10.0, 8.0, 2u8, .Color { color: l.quiet })
+        v.rect("dot", ui.Box.fixed(8.0, 8.0).with_style(v.style(ui.Style { bg: .Some(swatch(w.tabs.groups[g].color, l)), corners: .Circle })))
+        if w.modal is .Rename { group: which, line } && which == id { edit_line(l, line, "", 12.0, mut v) } else {
+            v.text_box("name", w.tabs.groups[g].name, .Fill, pt(15.0), words(mut v, l.ink, 12.0, ui.FACE_SEMIBOLD))
+        }
+        if shut {
+            let rings = false
+            for i in first..first + count { if w.tab_bell(i) { rings = true } }
+            if rings { sym(mut v, "bell", "bell.fill", 12.0, 9.0, 1u8, .Color { color: l.bell }) }
+            v.text("count", "$count", words(mut v, l.quiet, 11.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+fn draw_tab(w: Win, l: Look, i: u64, mut v: ui.View<Msg>) {
+    let id = w.tabs.items[i].id
+    let chosen = i == w.tabs.selected
+    let grouped = w.tabs.group_index(w.tabs.items[i].group)
+    let f = w.fade_of(i)
+    let skin = v.style(ui.Style { bg: .Some(tint(l, f.hover * 0.06 * (1.0 - f.chosen) + f.chosen * 0.12)), radius: 8.0 })
+    v.stack_at("tab", id, ui.Box { w: .Fill, h: pt(ITEM_H) }) { mut v =>
+        if grouped is .Some(g) {
+            let rail = v.style(ui.Style { bg: .Some(swatch(w.tabs.groups[g].color, l)) })
+            v.stack("rail", at(6.0, 0.0)) { mut v => v.rect("line", ui.Box.fixed(2.0, ITEM_H + 2.0).with_style(rail)) }
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: if grouped is .Some(_) { 12.0 } else { 0.0 } } }) { mut v =>
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, style: skin, pad: ui.Insets { left: 6.0, right: 8.0 } }) { mut v =>
+                v.on_drag({ e => .Some(Msg.TabPress { tab: id, drag: e }) })
+                v.on_right_click(Msg.TabMenu(id))
+                v.describe_click_label(w.tab_title(i))
+                let own = w.tabs.items[i].color
+                let ink = if own != .None { swatch(own, l) } else if grouped is .None { ui.Color.scale_alpha(l.accent, f.chosen) } else { ui.Color.clear() }
+                v.rect("mark", ui.Box.fixed(3.0, 14.0).with_style(v.style(ui.Style { bg: .Some(ink), corners: .Capsule })))
+                let room = w.sidebar_w - 15.0 - 14.0 - 3.0 - 8.0 - 8.0 - 18.0 - (if grouped is .Some(_) { 12.0 } else { 0.0 })
+                name_in(w.tab_title(i), room, 13.0, if chosen { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, tint(l, 0.55 + 0.45 * f.chosen), mut v)
+                tab_end(w, l, i, 18.0, mut v)
+            }
+        }
+    }
+}
+
+/// How far tab `i` has faded into its selected and hovered look.
+fn Win.fade_of(w: Win, i: u64) -> Fade {
+    for f in w.fades { if f.tab == w.tabs.items[i].id { return f } }
+    Fade { tab: w.tabs.items[i].id, chosen: if i == w.tabs.selected { 1.0 } else { 0.0 } }
+}
+
+/// A tab's name on one line, shortened in the middle to `room` points.
+fn name_in(text: str, room: f32, size: f32, face: u8, ink: ui.Color, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(size, face)
+    let shown = text.clone()
+    if v.measure_text(shown, font) > room {
+        let (lo, hi): (u64, u64) = (3, std.num.min(text.len(), 400))
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if v.measure_text(middle(text, mid), font) <= room { lo = mid } else { hi = mid }
+        }
+        shown = middle(text, lo)
+    }
+    v.text_box("title", shown, .Fill, pt(size + 4.0), words(mut v, ink, size, face))
+}
+
+/// The bell, which gives way to the close button while the pointer is on the tab.
+fn tab_end(w: Win, l: Look, i: u64, size: f32, mut v: ui.View<Msg>) {
+    let over = w.hot_tab == w.tabs.items[i].id
+    v.stack("end", ui.Box.fixed(size, 18.0)) { mut v =>
+        if w.tab_bell(i) && !over { v.row("bell", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => sym(mut v, "icon", "bell.fill", 12.0, 10.0, 1u8, .Color { color: l.bell }) } }
+        if over {
+            let skin = v.style(ui.Style { hover_bg: .Some(tint(l, 0.1)), corners: .Circle })
+            v.row("close", ui.Box { w: pt(18.0), h: pt(18.0), align: .Center, justify: .Center, style: skin }) { mut v =>
+                v.on_click(Msg.CloseTabId(w.tabs.items[i].id))
+                v.describe_click_label("Close Tab")
+                sym(mut v, "icon", "xmark", 10.0, 8.0, 2u8, .Color { color: l.quiet })
+            }
+        }
+    }
+}
+
+fn draw_tabbar(w: Win, l: Look, mut v: ui.View<Msg>) {
+    let compact = w.tabs_on_top()
+    let tall = if compact { TITLE_H } else { TABBAR_H }
+    let back = v.style(ui.Style { bg: if compact { .None } else { .Some(l.side) } })
+    let clip = v.style(ui.Style { clip_children: true })
+    let left: f32 = if !compact { 0.0 } else if on_mac() { LEAD } else { 8.0 }
+    v.stack("tabbar", ui.Box.fill().with_pad(ui.Insets { left, top: if compact { 0.0 } else { w.top() }, right: if compact { 12.0 } else { 0.0 } })) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: pt(tall), align: .Center, style: back }) { mut v =>
+            v.stack("clip", ui.Box { w: .Fill, h: pt(tall), style: clip }) { mut v =>
+                v.row("tabs", ui.Box { w: .Hug, h: pt(tall), align: .Center, gap: 3.0, pad: ui.Insets { left: 6.0 - w.bar_x, right: 6.0 } }) { mut v =>
+                    for r in w.tabs.rows() {
+                        match r {
+                            .Header { group, first, count } => bar_group(w, l, group, first, count, mut v)
+                            .Item { tab } => bar_tab(w, l, tab, mut v)
+                        }
+                    }
+                }
+            }
+            if !w.shared.plus_in_title {
+                v.row("gap", ui.Box { w: pt(6.0), h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
+                icon_button(l, "plus", "plus", "New Tab or Worktree", 24.0, 12.0, Msg.PlusMenu, mut v)
+                v.rect("after", ui.Box.fixed(6.0, 1.0))
+            }
+        }
+        if !compact { v.stack("line", at(0.0, TABBAR_H - 1.0)) { mut v => v.rect("ink", ui.Box { w: .Fill, h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) } }
+    }
+}
+
+/// How tall the buttons in the tab bar are.
+fn Win.bar_button(w: Win) -> f32 { if w.tabs_on_top() { 26.0 } else { 32.0 } }
+
+fn bar_tab(w: Win, l: Look, i: u64, mut v: ui.View<Msg>) {
+    let id = w.tabs.items[i].id
+    let chosen = i == w.tabs.selected
+    let grouped = w.tabs.group_index(w.tabs.items[i].group)
+    let skin = v.style(ui.Style { bg: .Some(tint(l, 0.035 + 0.085 * w.fade_of(i).chosen)), radius: 6.0, clip_children: true })
+    v.stack_at("tab", id, ui.Box { w: pt(TAB_W), h: pt(w.bar_button()), style: skin }) { mut v =>
+        v.on_drag({ e => .Some(Msg.TabPress { tab: id, drag: e }) })
+        v.on_right_click(Msg.TabMenu(id))
+        v.describe_click_label(w.tab_title(i))
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0 } }) { mut v =>
+            let own = w.tabs.items[i].color != .None && grouped is .None
+            let rings = w.tab_bell(i)
+            if own { v.rect("dot", ui.Box.fixed(6.0, 6.0).with_style(v.style(ui.Style { bg: .Some(swatch(w.tabs.items[i].color, l)), corners: .Circle }))) }
+            let room = TAB_W - 10.0 - 26.0 - 6.0 - (if own { 12.0 } else { 0.0 }) - (if rings { 18.0 } else { 0.0 })
+            name_in(w.tab_title(i), room, 12.0, if chosen { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, l.ink, mut v)
+            if rings { sym(mut v, "bell", "bell.fill", 12.0, 10.0, 1u8, .Color { color: l.bell }) }
+            v.row("close", ui.Box { w: pt(26.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(Msg.CloseTabId(id))
+                v.describe_click_label("Close Tab")
+                sym(mut v, "icon", "xmark", 10.0, 8.0, 2u8, .Color { color: l.ink })
+            }
+        }
+        if grouped is .Some(g) { group_line(w.bar_button(), swatch(w.tabs.groups[g].color, l), mut v) }
+    }
+}
+
+fn group_line(tall: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.stack("under", at(0.0, tall - 3.0)) { mut v => v.rect("line", ui.Box { w: .Fill, h: pt(3.0), style: v.style(ui.Style { bg: .Some(ink) }) }) }
+}
+
+fn bar_group(w: Win, l: Look, g: u64, first: u64, count: u64, mut v: ui.View<Msg>) {
+    let id = w.tabs.groups[g].id
+    let run = w.tabs.items[first].id
+    let shut = w.tabs.groups[g].collapsed
+    let ink = swatch(w.tabs.groups[g].color, l)
+    let holds = shut && w.tabs.selected >= first && w.tabs.selected < first + count
+    let into = w.drop_on(Row.Header { group: g, first, count }) is .Some(d) && d.into
+    let skin = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(l.side, ink, if into { 0.25 } else { 0.12 })), border_w: if holds { 1.0 } else { 0.0 }, border: .Some(tint(l, 0.6)), radius: 6.0, clip_children: true })
+    v.stack_at("group", run, ui.Box { w: .Hug, h: pt(w.bar_button()), style: skin }) { mut v =>
+        v.on_drag({ e => .Some(Msg.GroupPress { group: id, first: run, drag: e }) })
+        v.on_right_click(Msg.GroupMenu(id))
+        v.describe_click_label(if shut { "Expand Group" } else { "Collapse Group" })
+        v.row("face", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            sym(mut v, "chevron", if shut { "chevron.right" } else { "chevron.down" }, 10.0, 8.0, 2u8, .Color { color: l.ink })
+            if w.modal is .Rename { group: which, line } && which == id { v.row("edit", ui.Box { w: pt(120.0), h: .Fill, align: .Center }) { mut v => edit_line(l, line, "", 12.0, mut v) } } else {
+                v.text("name", middle(w.tabs.groups[g].name, 25), words(mut v, l.ink, 12.0, ui.FACE_SEMIBOLD))
+            }
+            if shut {
+                let rings = false
+                for i in first..first + count { if w.tab_bell(i) { rings = true } }
+                if rings { sym(mut v, "bell", "bell.fill", 12.0, 10.0, 1u8, .Color { color: l.bell }) }
+                v.text("count", "$count", words(mut v, l.ink, 11.0, ui.FACE_REGULAR))
+            }
+        }
+        group_line(w.bar_button(), ink, mut v)
+    }
+}
+
+/// The name of what is being dragged, beside the pointer.
+fn draw_chip(w: Win, l: Look, mut v: ui.View<Msg>) {
+    let text = match w.dragging {
+        .Some(.Tab(id)) => if w.tabs.index_of(id) is .Some(i) { w.tab_title(i) } else { return }
+        .Some(.Run(id)) => if w.tabs.index_of(id) is .Some(i) && w.tabs.group_index(w.tabs.items[i].group) is .Some(g) { w.tabs.groups[g].name.clone() } else { return }
+        .None => return
+    }
+    let wide: f32 = if w.side() > 0.0 { 200.0 } else { TAB_W }
+    let skin = v.style(ui.Style { bg: .Some(if l.dark { ui.Color.from_rgb(0x1E1E1E, 1.0) } else { ui.Color.from_rgb(0xFFFFFF, 1.0) }), radius: 6.0, clip_children: true })
+    v.stack("chip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }), pad: ui.Insets { left: std.num.max(w.chip.0, 0.0), top: std.num.max(w.chip.1, 0.0) } }) { mut v =>
+        v.row("body", ui.Box { w: pt(wide), h: pt(32.0), align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text_box("text", text, .Fill, pt(16.0), words(mut v, l.ink, 12.0, ui.FACE_REGULAR)) }
+    }
+}
+
+/// The line that shows where a dragged tab would land.
+fn draw_drop(w: Win, l: Look, mut v: ui.View<Msg>) {
+    let .Some(d) = w.drop else { return }
+    if d.drop.into { return }
+    let mark = v.style(ui.Style { bg: .Some(l.accent), radius: 1.0 })
+    let r = d.over
+    if w.side() > 0.0 {
+        let y = if d.drop.after { r.y + r.h } else { r.y - 1.0 }
+        v.stack("drop", at(r.x, std.num.max(y - 0.5, w.top()))) { mut v => v.rect("line", ui.Box.fixed(r.w, 2.0).with_style(mark)) }
+    } else {
+        let x = if d.drop.after { r.x + r.w + 1.0 } else { r.x - 2.0 }
+        v.stack("drop", at(std.num.max(x, 0.0), r.y)) { mut v => v.rect("line", ui.Box.fixed(2.0, r.h).with_style(mark)) }
+    }
+}
+
+// The footer
+
+/// A ring that starts at the top and runs clockwise.
+fn ring(key: str, size: f32, width: f32, share: Option<f64>, track: ui.Color, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut ctx =>
+        let mid = ui.canvas.Pt { x: ctx.bounds.x + size / 2.0, y: ctx.bounds.y + size / 2.0 }
+        let turn: f32 = 6.2831855
+        let from: f32 = -1.5707964
+        let line = ui.canvas.StrokeStyle.plain(track)
+        line.width = width
+        ctx.arc(mid, (size - width) / 2.0, from, from + turn, line)
+        if share is .Some(f) && f > 0.0 {
+            line.ink = ink
+            ctx.arc(mid, (size - width) / 2.0, from, from + turn * std.num.clamp(f, 0.0, 1.0).to_f32(), line)
+        }
+    })
+}
+
+/// A turning arc for work that has no known length.
+fn spinner(key: str, size: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, { mut ctx =>
+        let line = ui.canvas.StrokeStyle.plain(ink)
+        line.width = 1.6
+        line.drift = .Spin { rad_per_s: 6.0 }
+        ctx.arc(ui.canvas.Pt { x: ctx.bounds.x + size / 2.0, y: ctx.bounds.y + size / 2.0 }, size / 2.0 - 1.0, 0.0, 4.4, line)
+    })
+}
+
+fn meter_key(p: Provider) -> str { match p { .Codex => "codex", .Claude => "claude" } }
+
+fn draw_footer(w: Win, l: Look, mut v: ui.View<Msg>) {
+    v.col("foot", ui.Box { w: .Fill, h: pt(FOOTER_H) }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+        v.row("row", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+            if w.shared.tracker {
+                for m in w.shared.meters {
+                    let hover = v.style(ui.Style { hover_bg: .Some(tint(l, 0.08)), radius: 8.0 })
+                    v.stack(meter_key(m.provider), ui.Box { w: pt(36.0), h: pt(36.0), align: .Center, justify: .Center, style: hover }) { mut v =>
+                        v.on_click(Msg.ShowQuota(m.provider))
+                        v.describe_click_label("${m.provider.name()}, ${m.summary()}")
+                        v.stack("ringed", at(4.0, 4.0)) { mut v => ring("ring", 28.0, 2.0, m.share(), tint(l, 0.15), l.ink, mut v) }
+                        v.stack("logo", at(9.0, 9.0)) { mut v =>
+                            let art = if m.provider == .Claude { "claude" } else if l.dark { "codex:dark" } else { "codex:light" }
+                            if w.picture(art) is .Some(id) { v.image("image", ui.Size { w: 18.0, h: 18.0 }, id) }
+                        }
+                    }
+                }
+            }
+            v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
+            let hover = v.style(ui.Style { hover_bg: .Some(tint(l, 0.08)), radius: 8.0 })
+            v.row("gear", ui.Box { w: pt(36.0), h: pt(36.0), align: .Center, justify: .Center, style: hover }) { mut v =>
+                v.on_click(Msg.Do(.Settings))
+                v.describe_click_label("Settings")
+                sym(mut v, "icon", "gearshape", 24.0, 16.0, 0u8, .Color { color: l.quiet })
+            }
+        }
+    }
+}
+
+/// The share of the ring that is drawn: what is left of the short window, or else of the week.
+pub fn Meter.share(m: Meter) -> Option<f64> {
+    let q = m.quota?
+    let a = q.main()?
+    .Some(std.num.clamp((100.0 - a.used) / 100.0, 0.0, 1.0))
+}
+
+// Hovering
+
+/// The controls that explain themselves, with the words they show.
+pub fn Win.tips(w: Win) -> Vec<(ui.Id, str)> {
+    let out: Vec<(ui.Id, str)> = []
+    let title = top_id("title")
+    out.push((title.child("lead").child("toggle"), if w.side() > 0.0 { "Hide Tab Sidebar" } else { "Show Tab Sidebar" }))
+    out.push((plus_id(w), "New Tab or Worktree"))
+    out.push((title.child("trail").child("unzoom"), "Reset Zoom"))
+    out.push((title.child("trail").child("opener").child("open"), "Open in ${w.shared.opener_name()}"))
+    out.push((title.child("trail").child("opener").child("more"), "Open With"))
+    if w.side() > 0.0 {
+        let row = top_id("sidebar").child("lines").child("foot").child("row")
+        for m in w.shared.meters { out.push((row.child(meter_key(m.provider)), "${m.provider.name()}\n${m.summary()}")) }
+        out.push((row.child("gear"), "Settings"))
+    }
+    for r in w.tabs.rows() { if r is .Header { group, .. } { out.push((row_id(w, r), if w.tabs.groups[group].collapsed { "Expand Group" } else { "Collapse Group" })) } }
+    out
+}
+
+/// The lines of tab `i`'s card: whether it has its own title line and a last line.
+fn card_shape(w: Win, i: u64) -> (str, str, bool) {
+    let title = w.tab_title(i)
+    let .Some(f) = w.folder_of(i) else { return (title, "", false) }
+    let .Some(s) = f.status else { return (title, "", f.failed) }
+    let head = s.name()
+    let last = f.failed || s.conflicts || s.stale || s.lines is .None || s.pull != Pull.NotApplicable
+    let under = if title == head { "" } else { title }
+    (head, under, last)
+}
+
+pub fn card_height(w: Win, i: u64) -> f32 {
+    let (_, title, last) = card_shape(w, i)
+    38.0 + (if title.is_empty() { 0.0 } else { 22.0 }) + (if last { 28.0 } else { 0.0 })
+}
+
+fn draw_card(w: Win, l: Look, c: Card, mut v: ui.View<Msg>) {
+    let .Some(i) = w.tabs.index_of(c.tab) else { return }
+    let (head, title, last) = card_shape(w, i)
+    let found = w.folder_of(i)
+    let status: Option<GitStatus> = if found is .Some(f) { f.status } else { .None }
+    let (green, red): (u32, u32) = if l.dark { (0x65D98B, 0xFF8B86) } else { (0x147D37, 0xB42318) }
+    let inks = l
+    inks.green = ui.Color.from_rgb(green, 1.0)
+    inks.red = ui.Color.from_rgb(red, 1.0)
+    let float = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("card", ui.Box { w: .Fill, h: .Fill, style: float, pad: ui.Insets { left: c.x, top: c.y } }) { mut v =>
+        v.col("body", ui.Box { w: pt(CARD_W), h: pt(card_height(w, i)), gap: 6.0, style: panel(mut v, l), pad: ui.Insets.all(10.0) }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: pt(18.0), gap: 6.0, align: .Center }) { mut v =>
+                if status is .Some(_) { mark_image(w, l, .Branch, 13.0, mut v) }
+                v.text_box("name", head, .Fill, pt(16.0), words(mut v, l.ink, 12.0, ui.FACE_MEDIUM))
+                if status is .Some(s) && s.lines is .Some(n) && (n.0 > 0 || n.1 > 0) { draw_counts(inks, n, 12.0, 5.0, mut v) }
+            }
+            if !title.is_empty() { v.text_box("title", title, .Fill, pt(16.0), words(mut v, l.ink, 12.0, ui.FACE_REGULAR)) }
+            if last {
+                v.row("last", ui.Box { w: .Fill, h: pt(22.0), gap: 6.0, align: .Center }) { mut v =>
+                    let plain = words(mut v, l.ink, 12.0, ui.FACE_REGULAR)
+                    if status is .Some(s) {
+                        match s.pull {
+                            .Found { number, state, url } => {
+                                let skin = v.style(ui.Style { hover_bg: .Some(tint(l, 0.1)), radius: 5.0 })
+                                v.row("pull", ui.Box { w: .Hug, h: pt(20.0), align: .Center, style: skin, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                                    v.on_click(Msg.OpenUrl(url))
+                                    v.describe_click_label("Open pull request $number")
+                                    v.text("text", "PR #$number · ${state.label()}", plain)
+                                }
+                            }
+                            .Loading => v.text("pull", "Checking PR…", plain)
+                            .Missing => v.text("pull", "No PR", plain)
+                            .Unavailable => v.text("pull", "GitHub unavailable", plain)
+                            .NotApplicable => {}
+                        }
+                        if s.conflicts { v.text("clash", "Merge conflicts", words(mut v, inks.red, 12.0, ui.FACE_REGULAR)) } else if s.lines is .None { v.text("clash", "Changes unavailable", plain) }
+                        if s.stale { v.text("stale", "Last known status", plain) }
+                    }
+                    if found is .Some(f) && f.failed { v.text("failed", "Git refresh failed", plain) }
+                }
+            }
+        }
+    }
+}
+
+fn draw_tip(w: Win, l: Look, t: Tip, mut v: ui.View<Msg>) {
+    let lines = t.text.lines()
+    let longest: u64 = 0
+    for s in lines { longest = std.num.max(longest, s.len()) }
+    // Wide enough for the longest line at 12 points; the box itself fits its text.
+    let x = std.num.max(std.num.min(t.x + 8.0, w.w - longest.to_f32() * 6.6 - 24.0), 6.0)
+    let y = std.num.max(std.num.min(t.y + 18.0, w.h - lines.len().to_f32() * 17.0 - 16.0), 4.0)
+    let float = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("tip", ui.Box { w: .Fill, h: .Fill, style: float, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.col("body", ui.Box { w: .Hug, h: .Hug, gap: 3.0, style: panel(mut v, l), pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+            for i in 0..lines.len() { v.row_at("line", i, ui.Box { w: .Hug, h: pt(14.0), align: .Center }) { mut v => v.text("text", lines[i], words(mut v, l.ink, 12.0, ui.FACE_REGULAR)) } }
+        }
+    }
+}
+
+// The update button
+
+/// How the update button looks: fill, ink and symbol.
+fn pill_look(u: Update, l: Look) -> (ui.Color, ui.Color, str) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let card = ui.Color.mix_srgb(l.bg, l.ink, 0.1)
+    match u {
+        .Found { .. } => (l.accent, white, "shippingbox.fill")
+        .UpToDate { .. } => (ui.Color.from_rgb(0x05457F, 1.0), white, "info.circle")
+        .Failed { .. } => (ui.Color.mix_srgb(l.bg, l.bell, 0.2), l.bell, "exclamationmark.triangle.fill")
+        .Ready { .. } => (card, l.ink, "power.circle")
+        .Preparing(_) => (card, l.ink, "shippingbox")
+        .Downloading { .. } => (card, l.ink, "arrow.down.circle")
+        _ => (card, l.ink, "arrow.triangle.2.circlepath")
+    }
+}
+
+fn draw_pill(w: Win, l: Look, mut v: ui.View<Msg>) {
+    let text = w.shared.update.text()
+    if text.is_empty() || w.quick { return }
+    let (fill, ink, symbol) = pill_look(w.shared.update, l)
+    let float = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("pillbox", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .End, style: float, pad: ui.Insets { right: 8.0, bottom: 8.0 } }) { mut v =>
+        let skin = v.style(ui.Style { bg: .Some(fill), hover_opacity: .Some(0.9), corners: .Capsule })
+        v.row("pill", ui.Box { w: .Hug, h: pt(22.0), gap: 6.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.on_click(Msg.ShowUpdate)
+            v.describe_click_label(text)
+            match w.shared.update {
+                .Checking { .. } => spinner("icon", 14.0, ink, mut v)
+                .Downloading { release, got } => ring("icon", 14.0, 2.0, release.fraction(got), tint(l, 0.2), l.ink, mut v)
+                _ => sym(mut v, "icon", symbol, 14.0, 11.0, 1u8, .Color { color: ink })
+            }
+            v.text("text", middle(text, 60), words(mut v, ink, 11.0, ui.FACE_MEDIUM))
+        }
+    }
+}

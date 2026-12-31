@@ -1,0 +1,382 @@
+/// What the system does for the app where there is no macOS: the applications that open folders, dialogs,
+/// notifications and fonts, through desktop entries and the usual command line tools.
+namespace bungur
+
+pub fn on_mac() -> bool { termview.HostPlatform.current() == .MacOs }
+
+/// An application's `.desktop` file.
+@derive(Eq, Show)
+pub struct DesktopEntry {
+    pub id: str = ""
+    pub path: str = ""
+    pub name: str = ""
+    pub exec: str = ""
+    pub icon: str = ""
+    pub mimes: Vec<str> = []
+    pub terminal: bool = false
+    pub hidden: bool = false
+    pub only_in: Vec<str> = []
+    pub not_in: Vec<str> = []
+}
+
+fn listed(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in value.split(";") { if !x.is_empty() { out.push(x.clone()) } }
+    out
+}
+
+/// Reads the `[Desktop Entry]` group; `.None` for what is not an application that can be started.
+pub fn parse_entry(id: str, path: str, text: str) -> Option<DesktopEntry> {
+    let e = DesktopEntry { id: id.clone(), path: path.clone() }
+    let (inside, app) = (false, false)
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") { inside = line == "[Desktop Entry]"; continue }
+        if !inside { continue }
+        let at = line.find("=") catch { NotFound => continue }
+        let value = line[at + 1..line.len()].trim()
+        match line[0..at].trim() {
+            "Type" => app = value == "Application"
+            "Name" => e.name = plain_value(value)
+            "Exec" => e.exec = value
+            "Icon" => e.icon = value
+            "MimeType" => e.mimes = listed(value)
+            "Terminal" => e.terminal = value == "true"
+            "NoDisplay" | "Hidden" => if value == "true" { e.hidden = true }
+            "OnlyShowIn" => e.only_in = listed(value)
+            "NotShowIn" => e.not_in = listed(value)
+            _ => {}
+        }
+    }
+    if app && !e.name.is_empty() && !e.exec.is_empty() { .Some(e) } else { .None }
+}
+
+fn plain_value(value: str) -> str {
+    let out = ""
+    let escaped = false
+    for c in value.chars() {
+        if !escaped && c == '\\' { escaped = true; continue }
+        if escaped { match c { 's' => out.push(" "), 'n' => out.push("\n"), 't' => out.push("\t"), 'r' => out.push("\r"), _ => std.text.push_char(mut out, c) } } else { std.text.push_char(mut out, c) }
+        escaped = false
+    }
+    if escaped { out.push("\\") }
+    out
+}
+
+/// The program and arguments that open `target`. Double quotes group words, and a backslash inside them keeps
+/// the next `"`, backtick, `$` or backslash.
+pub fn DesktopEntry.command(e: DesktopEntry, target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let (quoted, named) = (false, false)
+    let cs: Vec<str> = []
+    for c in e.exec.chars() { let s = ""; std.text.push_char(mut s, c); cs.push(s) }
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i].clone()
+        let next = if i + 1 < cs.len() { cs[i + 1].clone() } else { "" }
+        i += 1
+        if c == "\"" {
+            quoted = !quoted
+        } else if c == "\\" && quoted && (next == "\"" || next == "`" || next == "$" || next == "\\") {
+            word.push(next)
+            i += 1
+        } else if !quoted && (c == " " || c == "\t") {
+            if !word.is_empty() { out.push(std.mem.take(mut word)) }
+        } else if c == "%" {
+            i += 1
+            match next {
+                "%" => word.push("%")
+                "f" | "F" => { named = true; word.push(target) }
+                "u" | "U" => { named = true; word.push(file_url(target)) }
+                "c" => word.push(e.name)
+                "k" => word.push(e.path)
+                "i" => if !e.icon.is_empty() { out.push("--icon"); word.push(e.icon) }
+                _ => {}
+            }
+        } else { word.push(c) }
+    }
+    if !word.is_empty() { out.push(word) }
+    if !out.is_empty() && !named { out.push(target.clone()) }
+    out
+}
+
+/// `file://` with everything but plain characters escaped, and the slash that marks a folder.
+pub fn file_url(folder: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "file://"
+    let bytes = std.bytes.of_str(folder)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+        let v = b.to_u64()
+        if plain { out.push(folder[i..i + 1]) } else { out.push("%${digits[v / 16..v / 16 + 1]}${digits[v % 16..v % 16 + 1]}") }
+    }
+    if !out.ends_with("/") { out.push("/") }
+    out
+}
+
+/// The entry that a `mimeapps.list` names for folders.
+pub fn default_opener(text: str) -> str {
+    let inside = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") { inside = line == "[Default Applications]"; continue }
+        if inside && line.starts_with("inode/directory") {
+            let at = line.find("=") catch { NotFound => continue }
+            for id in listed(line[at + 1..line.len()].trim()) { return id.trim() }
+        }
+    }
+    ""
+}
+
+/// The folders that hold `applications` and `icons`, the user's own first.
+fn share_folders() -> Vec<str> needs { std.sys.Env } {
+    let own = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let out: Vec<str> = [if own.starts_with("/") { own } else { "${std.sys.Env.var("HOME") ?? ""}/.local/share" }]
+    let system = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    for d in (if system.is_empty() { "/usr/local/share:/usr/share" } else { system }).split(":") { if !d.is_empty() && !out.contains(d) { out.push(d.clone()) } }
+    out
+}
+
+fn gather_entries(root: str, below: str, depth: u64, mut seen: Set<str>, mut out: Vec<DesktopEntry>) needs { std.sys.Fs } {
+    let list = std.sys.Fs.list("$root$below") catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for x in list { names.push(x.name.clone()) }
+    names.sort()
+    for name in names {
+        let path = "$root$below/$name"
+        if !name.ends_with(".desktop") { if depth < 3 && !name.contains(".") { gather_entries(root, "$below/$name", depth + 1, mut seen, mut out) }; continue }
+        // The folders below `applications` are part of an entry's name.
+        let id = "$below/$name".replace("/", "-")
+        id = id[1..id.len()].clone()
+        if !seen.insert(id.clone()) { continue }
+        if read_file(path) is .Some(text) && parse_entry(id, path, text) is .Some(e) { out.push(e.clone()) }
+    }
+}
+
+/// The applications that can open a folder.
+fn linux_apps() -> Vec<AppInfo> needs { std.sys.Env, std.sys.Fs } {
+    let folders = share_folders()
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config.is_empty() { config = "${std.sys.Env.var("HOME") ?? ""}/.config" }
+    let lists: Vec<str> = ["$config/mimeapps.list"]
+    for d in folders { lists.push("$d/applications/mimeapps.list") }
+    let first = ""
+    for f in lists { if first.is_empty() && read_file(f) is .Some(text) { first = default_opener(text) } }
+    let desktops = (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").split(":")
+    let entries: Vec<DesktopEntry> = []
+    let seen: Set<str> = Set.new()
+    for d in folders { gather_entries("$d/applications", "", 0, mut seen, mut entries) }
+    let out: Vec<AppInfo> = []
+    for e in entries { if e.opens_folders(desktops) { out.push(AppInfo { name: e.name.clone(), path: e.path.clone(), id: e.id.clone(), first: e.id == first }) } }
+    sort_apps(mut out)
+    out
+}
+
+pub fn DesktopEntry.opens_folders(e: DesktopEntry, desktops: [str]) -> bool {
+    let named = false
+    for d in desktops {
+        if e.not_in.contains(d) { return false }
+        if e.only_in.contains(d) { named = true }
+    }
+    !e.hidden && !e.terminal && e.mimes.contains("inode/directory") && (e.only_in.is_empty() || named)
+}
+
+/// The applications that can open `folder`: the default one first, then by name.
+pub fn folder_apps(folder: str) -> Vec<AppInfo> needs { Mac, std.sys.Env, std.sys.Fs } { if on_mac() { mac_apps(folder) } else { linux_apps() } }
+
+/// Opens `folder` in the application at `app`; what went wrong otherwise.
+pub fn open_with(app: str, folder: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if on_mac() {
+        let done = run_tool("/usr/bin/open", ["-a", app.clone(), folder.clone()], "", 10, 65_536)
+        if done is .Some(r) { return if r.code == 0i32 { .None } else { .Some(r.err.trim()) } }
+        return .Some("")
+    }
+    let words: Vec<str> = [app.clone(), folder.clone()]
+    if app.ends_with(".desktop") { words = if parse_entry(base_name(app), app, read_file(app) ?? "") is .Some(e) { e.command(folder) } else { [] } }
+    if words.is_empty() { return .Some("${base_name(app)} has no usable Exec line.") }
+    if start_apart(words, folder) { .None } else { .Some("") }
+}
+
+/// Starts a program that outlives the app and has no terminal.
+pub fn start_apart(words: [str], cwd: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+    cmd.cwd = cwd.clone()
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        match move (child.detach()) {
+            .Ok(_) => true
+            .Err(e) => {
+                let std.sys.IoDetachError { child: left, .. } = move e
+                left.abort()
+                false
+            }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn open_url(url: str) -> bool needs { ui.desktop.Host, std.sys.Process } { if on_mac() { (try ui.desktop.open_url(url)).is_ok() } else { start_apart(["xdg-open", url.clone()], "/") } }
+
+/// Shows a notification of the system.
+pub fn notify(title: str, body: str) needs { ui.desktop.Host, std.sys.Process } {
+    if !on_mac() { let _ = start_apart(["notify-send", "--app-name=Bungur", "--icon=com.adetxt.bungur", "--", title.clone(), body.clone()], "/"); return }
+    // Without permission to notify, the bell mark is what remains.
+    let _ = try ui.desktop.notify(ui.desktop.Notification { title: title.clone(), body: body.clone() })
+}
+
+pub enum Pick { File, Folder, App, SaveAs(str) }
+
+/// What a path that the user picks is for. The numbers are windows.
+pub enum After { OpenWith(u64), SaveTo { win: u64, text: str }, OpenFrom(u64), TreesIn(u64), Repository(u64) }
+
+/// macOS's own dialog.
+fn mac_pick(what: Pick, title: str, button: str, from: str) -> Option<str> needs { ui.desktop.Host } {
+    if what is .SaveAs(name) {
+        return try { ui.desktop.save_file(ui.desktop.SaveFileOptions { directory: .Some(from.clone()), default_name: .Some(name.clone()) })? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => .None }
+    }
+    let folder = what is .Folder
+    let options = ui.desktop.OpenFileOptions { title: .Some(title.clone()), prompt: .Some(button.clone()), directory: .Some(from.clone()), can_choose_files: !folder, can_choose_directories: folder, allowed_extensions: if what is .App { ["app"] } else { [] } }
+    let picked = try { ui.desktop.open_files(options)? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => .None }
+    if picked is .Some(all) && all.len() > 0 { .Some(all[0].clone()) } else { .None }
+}
+
+/// The desktop's dialog through its portal, or else the one that GNOME or KDE comes with. Waits for the user.
+pub fn linux_pick(what: Pick, title: str, button: str, from: str) -> Option<str> needs { Linux, std.sys.Process } {
+    let name = if what is .SaveAs(n) { n.clone() } else { "" }
+    let kind = match what { .Folder => 1i32, .SaveAs(_) => 2i32, _ => 0i32 }
+    let buf = Vec.filled<u8>(16_384, 0u8)
+    let n = Linux.pick(kind, std.bytes.of_str("$title\n$button\n$from\n$name\n"), mut buf)
+    if n >= 0 { return if n == 0 { .None } else { .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()])) } }
+    let start = if !name.is_empty() { "$from/$name" } else if from.ends_with("/") { from.clone() } else { "$from/" }
+    let gnome: Vec<str> = ["--file-selection", "--title=$title", "--filename=$start"]
+    if kind == 1i32 { gnome.push("--directory") }
+    if kind == 2i32 { gnome.push("--save") }
+    let kde: Vec<str> = ["--title", title.clone(), match kind { 1 => "--getexistingdirectory", 2 => "--getsavefilename", _ => "--getopenfilename" }, start]
+    for (program, args) in [("zenity", gnome), ("kdialog", kde)] {
+        // A dialog that is closed ends with code 1 and prints nothing.
+        if run_tool(program, args, "", 3600, 65_536) is .Some(r) { let path = r.out.trim(); return if r.code == 0i32 && !path.is_empty() { .Some(path) } else { .None } }
+    }
+    .None
+}
+
+/// Asks for a file or folder with the system's dialog, starting in `from`; `App.use_path` gets the answer.
+fn App.ask_path(mut a: App, what: Pick, title: str, button: str, from: str, move after: After) needs { ui.desktop.Host } {
+    if on_mac() { if mac_pick(what, title, button, from) is .Some(path) { a.paths_in.push((after, path)) } } else {
+        // Terminals go on working while the dialog is open.
+        a.todo.push(Job.Pick { what: what.clone(), title: title.clone(), button: button.clone(), from: from.clone(), after })
+    }
+}
+
+/// Does what a path was picked for.
+fn App.use_path(mut a: App, mut conns: Conns, after: After, path: str) needs { Desk } {
+    let id = match after { .OpenWith(w) | .OpenFrom(w) | .TreesIn(w) | .Repository(w) => w, .SaveTo { win, .. } => win }
+    let li: u64 = a.lives.len()
+    for i in 0..a.lives.len() { if a.lives[i].win.id == id { li = i } }
+    if li == a.lives.len() { if a.lives.is_empty() { return }; li = 0 }
+    a.lives[li].dirty = true
+    match after {
+        .OpenWith(_) => a.apply_shared(li, Msg.OpenIn { path: path.clone(), keep: true })
+        .SaveTo { text, .. } => if !write_file(path, text) { a.tell(li, "The workspace was not saved", "Bungur can't write to $path.") }
+        .OpenFrom(_) => if decode_window(read_file(path) ?? "") is .Some(w) { a.restore(mut conns, w) } else if !a.lives[li].closed { a.tell(li, "The workspace did not open", "${base_name(path)} is not a Bungur workspace.") }
+        .TreesIn(_) => {
+            a.saved.worktree_root = path.clone()
+            a.stale = true
+            let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+            a.lives[li].win.modal = match move modal {
+                .Settings(got) => { let p = got; a.read_page(mut p); Modal.Settings(p) }
+                other => other
+            }
+        }
+        .Repository(_) => {
+            let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+            a.lives[li].win.modal = match move modal {
+                .Trees(got) => {
+                    let t = got
+                    t.busy = true
+                    t.problem = ""
+                    a.todo.push(Job.Repo { folder: path.clone() })
+                    Modal.Trees(t)
+                }
+                other => other
+            }
+        }
+    }
+}
+
+/// Keys as xdg-desktop-portal writes them, such as `CTRL+SHIFT+grave`; `.None` for a key without a name there.
+pub fn portal_keys(c: Chord) -> Option<str> {
+    let key: str = match c.key {
+        .Char(cp) => {
+            let s = ""
+            match cp {
+                32 => s = "space"
+                39 => s = "apostrophe"
+                44 => s = "comma"
+                45 => s = "minus"
+                46 => s = "period"
+                47 => s = "slash"
+                59 => s = "semicolon"
+                61 => s = "equal"
+                91 => s = "bracketleft"
+                92 => s = "backslash"
+                93 => s = "bracketright"
+                96 => s = "grave"
+                _ => if (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) { if std.text.Char.check(cp) is .Some(ch) { std.text.push_char(mut s, ch) } }
+            }
+            s
+        }
+        .Enter => "Return"
+        .Tab => "Tab"
+        .Backspace => "BackSpace"
+        .Escape => "Escape"
+        .Insert => "Insert"
+        .Delete => "Delete"
+        .Left => "Left"
+        .Right => "Right"
+        .Up => "Up"
+        .Down => "Down"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "Prior"
+        .PageDown => "Next"
+        .F(n) => "F$n"
+        .Keypad(_) => ""
+    }
+    if key.is_empty() || c.any { return .None }
+    .Some("${if c.ctrl { "CTRL+" } else { "" }}${if c.alt { "ALT+" } else { "" }}${if c.shift { "SHIFT+" } else { "" }}${if c.cmd { "LOGO+" } else { "" }}$key")
+}
+
+/// The font for terminals when the config names none.
+pub fn default_font() -> str needs { std.sys.Process } {
+    if on_mac() { return "Menlo" }
+    let name = ""
+    if run_tool("fc-match", ["-f", "%{family}", "monospace"], "", 5, 65_536) is .Some(r) && r.code == 0i32 { for x in r.out.split(",") { if name.is_empty() { name = x.trim() } } }
+    if name.is_empty() { "DejaVu Sans Mono" } else { name }
+}
+
+/// The font families whose characters all have one width.
+pub fn fixed_fonts() -> Vec<str> needs { Mac, std.sys.Process } {
+    if on_mac() { return mac_fonts() }
+    let out: Vec<str> = []
+    // 100 is fontconfig's number for "monospaced".
+    if run_tool("fc-list", [":spacing=100", "family"], "", 5, 1_048_576) is .Some(r) {
+        for line in r.out.lines() { for name in line.split(",") { if !name.trim().is_empty() && !out.contains(name.trim()) { out.push(name.trim()) } } }
+    }
+    out.sort()
+    out
+}
+
+/// A picture scaled to `px` pixels square, as RGBA: by macOS where there is one, and by Blood's own decoders elsewhere.
+pub fn picture(data: [u8], px: u64) -> Option<Vec<u8>> needs { Mac } {
+    if on_mac() { return mac_picture(data, px) }
+    if std.text.from_utf8_lossy(data[0..std.num.min(data.len, 256)]).contains("<svg") {
+        let s = svg.render(data, px, px) catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
+        return .Some(s.pixels.clone())
+    }
+    let whole = image.decode(data, image.Caps.default()) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    let side = px.to_u32()
+    let small = image.resize(whole, side, side) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    .Some(small.pixels.clone())
+}

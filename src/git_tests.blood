@@ -1,0 +1,16 @@
+namespace bungur
+
+test "worktree lists parse" {
+    let w = parse_worktrees("worktree /a\0HEAD 11\0branch refs/heads/main\0\0worktree /b c\0HEAD 22\0detached\0locked why\0\0")
+    assert w.len() == 2
+    assert w[0] == Worktree { path: "/a", branch: "main", main: true }
+    assert w[1] == Worktree { path: "/b c", locked: true }
+}
+
+test "a new worktree's folder comes from its branch unless a name is typed" {
+    let t = Tree { busy: false, folder: "/src/app", parent: "/w", repo: .Some(Repo { root: "/src/app" }), fresh: true, branch: Line.of("feat/tabs"), name: Line.of("") }
+    assert t.ready()
+    assert !t.folder_name().contains("/")
+    t.name = Line.of("side")
+    assert t.target() == "/w/app/side"
+}

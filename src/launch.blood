@@ -1,0 +1,464 @@
+/// How a new terminal starts: the program and its folder, environment and first input, and the scripts that
+/// make shells report their folder, prompts and commands.
+namespace bungur
+
+/// What to run for a new pane. Names in `unset` are left out of the environment.
+pub struct Launch { pub program: str, pub args: Vec<str>, pub env: Vec<(str, str)>, pub unset: Vec<str> = [], pub shown: str = "" }
+
+/// Which shell gets the scripts.
+@derive(Copy, Eq, Show)
+pub enum Shell { None, Detect, Bash, Elvish, Fish, Nushell, Zsh }
+
+pub fn shell_named(value: str) -> Option<Shell> {
+    match value.trim() {
+        "none" => .Some(Shell.None)
+        "detect" | "" => .Some(Shell.Detect)
+        "bash" => .Some(Shell.Bash)
+        "elvish" => .Some(Shell.Elvish)
+        "fish" => .Some(Shell.Fish)
+        "nushell" => .Some(Shell.Nushell)
+        "zsh" => .Some(Shell.Zsh)
+        _ => .None
+    }
+}
+
+/// The shell that a program is, by its name.
+pub fn shell_of(program: str) -> Shell {
+    match base_name(program) {
+        "bash" => Shell.Bash
+        "elvish" => Shell.Elvish
+        "fish" => Shell.Fish
+        "nu" => Shell.Nushell
+        "zsh" => Shell.Zsh
+        _ => Shell.None
+    }
+}
+
+/// The program and arguments that a `command` line means; empty when it says nothing. `direct:` splits at
+/// spaces and uses no shell, and so does any line without something that a shell would expand.
+pub fn argv_of(command: str) -> Vec<str> {
+    let line = command.trim()
+    if line.starts_with("direct:") { return line[7..line.len()].trim().split(" ").filter { x => !x.is_empty() } }
+    if line.starts_with("shell:") { line = line[6..line.len()].trim() }
+    if line.is_empty() { return [] }
+    plain_words(line) ?? ["/bin/sh", "-c", "exec $line"]
+}
+
+/// The command as a message shows it.
+pub fn shown_command(command: str) -> str {
+    let line = command.trim()
+    if line.starts_with("direct:") { line = line[7..line.len()].trim() } else if line.starts_with("shell:") { line = line[6..line.len()].trim() }
+    line.clone()
+}
+
+/// Splits `line` into words, following quotes and backslashes. `.None` when a shell has to read it.
+pub fn plain_words(line: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let inside = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        i += 1
+        if c == ' ' || c == '\t' {
+            if inside { words.push(std.text.from_utf8_lossy(word.view_of())); word.clear(); inside = false }
+            continue
+        }
+        if c == '\'' {
+            inside = true
+            while true {
+                if i >= line.len() { return .None }
+                let d = line.byte(i)
+                i += 1
+                if d == '\'' { break }
+                word.push_byte(d)
+            }
+            continue
+        }
+        if c == '"' {
+            inside = true
+            while true {
+                if i >= line.len() { return .None }
+                let d = line.byte(i)
+                i += 1
+                if d == '"' { break }
+                if d == '$' || d == '`' { return .None }
+                if d == '\\' {
+                    if i >= line.len() { return .None }
+                    let e = line.byte(i)
+                    i += 1
+                    if e != '"' && e != '\\' { word.push_byte(d) }
+                    word.push_byte(e)
+                    continue
+                }
+                word.push_byte(d)
+            }
+            continue
+        }
+        if c == '\\' {
+            if i >= line.len() { return .None }
+            word.push_byte(line.byte(i))
+            i += 1
+            inside = true
+            continue
+        }
+        if "$$`*?[]{}()<>|&;!#\n".contains(std.text.from_utf8_lossy([c])) || (c == '~' && !inside) { return .None }
+        inside = true
+        word.push_byte(c)
+    }
+    if inside { words.push(std.text.from_utf8_lossy(word.view_of())) }
+    if words.is_empty() { return .None }
+    // `NAME=value program` sets a variable, which is a shell's work.
+    let at = words[0].find("=") catch { NotFound => return .Some(words) }
+    if at == 0 { return .Some(words) }
+    for k in 0..at {
+        let b = words[0].byte(k)
+        if !(b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .Some(words) }
+    }
+    .None
+}
+
+/// The folder a terminal starts in when nothing else says so. `here` is the folder that Bungur runs in, which
+/// is `/` when the desktop started it.
+pub fn start_folder(set: str, home: str, here: str) -> str {
+    let s = set.trim()
+    if s == "inherit" { return here.clone() }
+    if s == "home" || (s.is_empty() && (here == "/" || here.is_empty())) { return home.clone() }
+    if s.is_empty() { here.clone() } else { full_path(s, here, home) }
+}
+
+/// What the `input` settings type into a new terminal.
+fn first_input(values: [str]) -> Vec<u8> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for v in values {
+        if v.starts_with("path:") {
+            let path = v[5..v.len()].trim()
+            try {
+                let s = std.sys.Fs.stat(path)?
+                if s.kind is .File && s.len <= 10_485_760 { out.push_bytes(std.sys.Fs.read(path)?) }
+            } catch { std.sys.IoError { .. } => continue }
+        } else { out.push_str(unescape(if v.starts_with("raw:") { v[4..v.len()].clone() } else { v.clone() })) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The names of the features that are on, as the scripts read them.
+pub fn ShellFeatures.names(f: ShellFeatures, blink: bool) -> str {
+    let out: Vec<str> = []
+    if f.cursor { out.push(if blink { "cursor:blink" } else { "cursor:steady" }) }
+    if f.path { out.push("path") }
+    if f.ssh_env { out.push("ssh-env") }
+    if f.ssh_terminfo { out.push("ssh-terminfo") }
+    if f.sudo { out.push("sudo") }
+    if f.title { out.push("title") }
+    std.text.join(out, ",")
+}
+
+/// `path` with `dir` at its end, unless it is in there already.
+pub fn with_folder(path: str, dir: str) -> str {
+    if path.is_empty() { return dir.clone() }
+    for p in path.split(":") { if p == dir { return path.clone() } }
+    "$path:$dir"
+}
+
+/// The user's shell as a login shell, which runs when no command is set.
+fn default_argv() -> Vec<str> needs { std.sys.Env } { [std.sys.Env.var("SHELL") ?? "/bin/sh", "-l"] }
+
+/// How to start `argv`. `env` comes after everything else.
+pub fn launch(p: Paths, c: Config, argv: [str], env: [(str, str)]) -> Launch needs { std.sys.Env, std.sys.Fs } {
+    let out = Launch { program: argv[0].clone(), args: argv[1..argv.len()].to_vec(), env: [("COLORTERM", "truecolor"), ("TERM_PROGRAM", "bungur"), ("TERM_PROGRAM_VERSION", VERSION)], unset: ["COLUMNS", "LINES", "VTE_VERSION"] }
+    if std.sys.Env.var("LANG") is .None { out.env.push(("LANG", if on_mac() { "en_US.UTF-8" } else { "C.UTF-8" })) }
+    if !c.term.is_empty() { out.env.push(("TERM", c.term.clone())) }
+    let dir = "${p.data}/shell"
+    out.env.push(("BUNGUR_SHELL_DIR", dir.clone()))
+    if !p.bin.is_empty() {
+        out.env.push(("BUNGUR_BIN_DIR", p.bin.clone()))
+        out.env.push(("PATH", with_folder(std.sys.Env.var("PATH") ?? "", p.bin)))
+    }
+    let features = c.shell_features.names(c.cursor_blink)
+    if !features.is_empty() { out.env.push(("BUNGUR_SHELL_FEATURES", features)) }
+    match if c.shell_integration == .Detect { shell_of(out.program) } else { c.shell_integration } {
+        .Zsh => if keep("$dir/zsh/hooks.zsh", "${termview.shell_integration_script(.Zsh)}$POSIX_EXTRA$ZSH_EXTRA") && keep("$dir/zsh/.zshenv", ZSHENV) {
+            if std.sys.Env.var("ZDOTDIR") is .Some(z) { out.env.push(("BUNGUR_ZDOTDIR", z)) }
+            out.env.push(("ZDOTDIR", "$dir/zsh"))
+        }
+        .Bash => if bash_args(out.args) is .Some((args, more)) && keep("$dir/bash/hooks.bash", "${termview.shell_integration_script(.Bash)}$POSIX_EXTRA$BASH_EXTRA") && keep("$dir/bash/bashrc", BASHRC) {
+            out.args = ["--rcfile", "$dir/bash/bashrc"]
+            for x in args { out.args.push(x.clone()) }
+            for x in more { out.env.push(x.clone()) }
+        }
+        .Fish => if !runs_line(out.args) && keep("$dir/fish/hooks.fish", "${termview.shell_integration_script(.Fish)}$FISH_EXTRA") {
+            out.args.push("-C")
+            out.args.push("source ${quoted("$dir/fish/hooks.fish")}")
+        }
+        .Nushell => if !runs_line(out.args) && !out.args.contains("--lsp") && keep("$dir/nushell/hooks.nu", NU_HOOKS) {
+            // These come first, because a script's name ends nushell's own options.
+            let args: Vec<str> = ["--execute", "source ${std.json.encode("$dir/nushell/hooks.nu")}"]
+            for x in out.args { args.push(x.clone()) }
+            out.args = move args
+        }
+        // Elvish has no option for this: its rc.elv has to say `use bungur`.
+        .Elvish => if keep("$dir/xdg/elvish/lib/bungur.elv", ELVISH_HOOKS) {
+            let now = std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+            out.env.push(("XDG_DATA_DIRS", if now.is_empty() { "$dir/xdg" } else { "$dir/xdg:$now" }))
+        }
+        _ => {}
+    }
+    for e in c.env { out.env.push(e.clone()) }
+    for e in env { out.env.push(e.clone()) }
+    out
+}
+
+/// Whether a shell is told to run a line and leave, so that it shows no prompt.
+fn runs_line(args: [str]) -> bool {
+    for x in args {
+        if x == "-" || x == "--" { return false }
+        if x == "--command" || x.starts_with("--command=") || (x.len() > 1 && x.starts_with("-") && !x.starts_with("--") && x.contains("c")) { return true }
+    }
+    false
+}
+
+/// Bash's arguments with the ones about startup files taken out; those go to our own startup file as variables.
+/// `.None` when bash runs a line and leaves, or follows POSIX.
+pub fn bash_args(args: [str]) -> Option<(Vec<str>, Vec<(str, str)>)> {
+    if runs_line(args) { return .None }
+    let out: Vec<str> = []
+    let env: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let x = args[i]
+        i += 1
+        match x {
+            "--posix" => return .None
+            "-l" | "--login" => env.push(("BUNGUR_BASH_LOGIN", "1"))
+            "--norc" => env.push(("BUNGUR_BASH_NORC", "1"))
+            "--noprofile" => env.push(("BUNGUR_BASH_NOPROFILE", "1"))
+            "--rcfile" | "--init-file" => if i < args.len() { env.push(("BUNGUR_BASH_RCFILE", args[i].clone())); i += 1 }
+            "-" | "--" => { for k in i - 1..args.len() { out.push(args[k].clone()) }; break }
+            _ => out.push(x.clone())
+        }
+    }
+    .Some((out, env))
+}
+
+/// `text` as one word of a shell.
+fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// Makes sure `path` holds `text`.
+fn keep(path: str, text: str) -> bool needs { std.sys.Fs } { if read_file(path) == .Some(text.clone()) { true } else { write_file(path, text) } }
+
+/// Starts the program of a new pane. One that can't start is explained in the terminal, and the user's shell or
+/// `/bin/sh` takes its place. Gives what to write into the terminal, and whether something runs.
+fn App.start_program(a: App, mut conns: Conns, id: u64, command: str, folder: str, grid: vt.GridSize, env: [(str, str)]) -> (str, bool) needs { Desk } {
+    let wanted = argv_of(command)
+    let tries: Vec<Vec<str>> = []
+    if !wanted.is_empty() { tries.push(wanted) }
+    tries.push(default_argv())
+    tries.push(["/bin/sh"])
+    let first = ""
+    for i in 0..tries.len() {
+        let l = launch(a.paths, a.cfg, tries[i], env)
+        let line = std.text.join(tries[i], " ")
+        match conns.spawn(id, l.program, l.args, folder, grid, l.env, l.unset) {
+            .None => return (if i == 0 { "" } else { "\u{1b}[91m\u{1b}[1mBungur could not start $first\r\nStarted `$line` instead.\r\n\r\n" }, true)
+            .Some(why) => if i == 0 { first = "`$line`:\u{1b}[0m $why" }
+        }
+    }
+    ("\u{1b}[91m\u{1b}[1mBungur could not start $first\r\nPress any key to close.", false)
+}
+
+/// Asks the system for the folder of shells that do not report theirs.
+pub fn App.look_folders(mut a: App) needs { Mac, Tty, std.sys.Fs } {
+    for li in 0..a.lives.len() {
+        for p in 0..a.lives[li].win.panes.len() {
+            if a.lives[li].win.panes[p].told || a.lives[li].win.panes[p].ended { continue }
+            if a.folder_of_shell(a.lives[li].win.panes[p].id) is .Some(f) && f != a.lives[li].win.panes[p].cwd { a.lives[li].win.panes[p].cwd = f; a.lives[li].dirty = true }
+        }
+    }
+}
+
+fn App.folder_of_shell(a: App, pane: u64) -> Option<str> needs { Mac, Tty, std.sys.Fs } {
+    for w in a.wakes {
+        if w.pane != pane { continue }
+        let pid = if w.idle_group > 0i32 { w.idle_group } else { Tty.tcgetpgrp(w.fd) }
+        if pid <= 0i32 { return .None }
+        if !on_mac() { return .Some(std.sys.Fs.resolve("/proc/$pid/cwd") catch { std.sys.IoError { .. } => return .None }) }
+        let buf = Vec.filled<u8>(4096, 0u8)
+        let n = Mac.folder(pid, mut buf)
+        return if n > 0 { .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()])) } else { .None }
+    }
+    .None
+}
+
+// The scripts. BUNGUR_SHELL_FEATURES names the features that are on. A shell that Bungur does not start itself
+// can load its own from BUNGUR_SHELL_DIR.
+
+// zsh reads .zshenv from ZDOTDIR first. This one puts the user's ZDOTDIR back, reads their .zshenv,
+// and loads the hooks once their own startup files are done.
+const ZSHENV: str = r##"if [[ -n "${BUNGUR_ZDOTDIR+x}" ]]; then export ZDOTDIR="$BUNGUR_ZDOTDIR"; unset BUNGUR_ZDOTDIR; else unset ZDOTDIR; fi
+[[ -r "${ZDOTDIR:-$HOME}/.zshenv" ]] && source "${ZDOTDIR:-$HOME}/.zshenv"
+if [[ -o interactive ]]; then
+    _bungur_start() {
+        precmd_functions=(${precmd_functions:#_bungur_start})
+        [[ -r "$BUNGUR_SHELL_DIR/zsh/hooks.zsh" ]] && source "$BUNGUR_SHELL_DIR/zsh/hooks.zsh"
+        unfunction _bungur_start
+    }
+    typeset -ga precmd_functions
+    precmd_functions+=(_bungur_start)
+fi
+"##
+
+const ZSH_EXTRA: str = r##"
+_bungur_has() { [[ ",$BUNGUR_SHELL_FEATURES," == *,$1[,:]* ]] }
+if _bungur_has cursor; then
+    typeset -g _bungur_bar=5
+    [[ "$BUNGUR_SHELL_FEATURES" == *cursor:steady* ]] && _bungur_bar=6
+    _bungur_shape() { if [[ "$KEYMAP" == vicmd ]]; then printf '\033[%d q' $(( _bungur_bar - 4 )); else printf '\033[%d q' $_bungur_bar; fi }
+    _bungur_unshape() { printf '\033[0 q' }
+    autoload -Uz add-zle-hook-widget
+    add-zle-hook-widget line-init _bungur_shape
+    add-zle-hook-widget keymap-select _bungur_shape
+    preexec_functions+=(_bungur_unshape)
+fi
+if _bungur_has title; then
+    _bungur_title() { print -Pn '\033]2;%(4~|…/%3~|%~)\007' }
+    _bungur_command() { print -rn -- $'\033]2;'"${1//[[:cntrl:]]/ }"$'\007' }
+    precmd_functions+=(_bungur_title)
+    preexec_functions+=(_bungur_command)
+    # Prompt frameworks set a title of their own while the first prompt is made, so this comes after it.
+    _bungur_first() { _bungur_title; add-zle-hook-widget -d line-init _bungur_first }
+    autoload -Uz add-zle-hook-widget
+    add-zle-hook-widget line-init _bungur_first
+fi
+"##
+
+const BASH_EXTRA: str = r##"
+_bungur_ps1=""
+if [ "${BASH_VERSINFO[0]}" -ge 5 ]; then
+    case ",$BUNGUR_SHELL_FEATURES," in
+        *,cursor:blink,*) _bungur_ps1="\[\033[5 q\]"; PS0="${PS0:-}\[\033[0 q\]" ;;
+        *,cursor:steady,*) _bungur_ps1="\[\033[6 q\]"; PS0="${PS0:-}\[\033[0 q\]" ;;
+    esac
+fi
+case ",$BUNGUR_SHELL_FEATURES," in *,title,*) _bungur_ps1="$_bungur_ps1\[\033]2;\w\007\]" ;; esac
+_bungur_prompt() { case "$PS1" in *"$_bungur_ps1"*) ;; *) PS1="$PS1$_bungur_ps1" ;; esac; }
+if [ -n "$_bungur_ps1" ]; then PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_bungur_prompt"; fi
+"##
+
+// Works in both zsh and bash.
+const POSIX_EXTRA: str = r##"
+case ",$BUNGUR_SHELL_FEATURES," in *,path,*) if [ -n "$BUNGUR_BIN_DIR" ]; then case ":$PATH:" in *":$BUNGUR_BIN_DIR:"*) ;; *) PATH="$PATH:$BUNGUR_BIN_DIR" ;; esac; fi ;; esac
+case ",$BUNGUR_SHELL_FEATURES," in *,ssh-env,*)
+    ssh() { TERM=xterm-256color command ssh -o "SetEnv COLORTERM=truecolor" -o "SendEnv TERM_PROGRAM TERM_PROGRAM_VERSION" "$@"; } ;;
+esac
+# sudo drops TERMINFO, which matters only when something set it.
+case ",$BUNGUR_SHELL_FEATURES," in *,sudo,*) if [ -n "$TERMINFO" ]; then
+    sudo() {
+        local arg edits=
+        for arg in "$@"; do
+            case "$arg" in -e|--edit) edits=1; break ;; -*|*=*) ;; *) break ;; esac
+        done
+        if [ -n "$edits" ]; then command sudo "$@"; else command sudo --preserve-env=TERMINFO "$@"; fi
+    }
+fi ;; esac
+"##
+
+const FISH_EXTRA: str = r##"
+status is-interactive; or exit 0
+set -g _bungur_on (string split , -- "$BUNGUR_SHELL_FEATURES")
+if contains path $_bungur_on; and test -n "$BUNGUR_BIN_DIR"; and not contains -- "$BUNGUR_BIN_DIR" $PATH; set -gx PATH $PATH $BUNGUR_BIN_DIR; end
+if string match -q 'cursor:*' -- $_bungur_on
+    set -g _bungur_bar 5
+    contains cursor:steady $_bungur_on; and set -g _bungur_bar 6
+    function _bungur_shape --on-event fish_prompt; printf '\e[%d q' $_bungur_bar; end
+    function _bungur_unshape --on-event fish_preexec; printf '\e[0 q'; end
+end
+if not contains title $_bungur_on; function fish_title; end; end
+if contains ssh-env $_bungur_on
+    function ssh --wraps ssh; TERM=xterm-256color command ssh -o "SetEnv COLORTERM=truecolor" -o "SendEnv TERM_PROGRAM TERM_PROGRAM_VERSION" $argv; end
+end
+if contains sudo $_bungur_on; and test -n "$TERMINFO"
+    function sudo --wraps sudo
+        for arg in $argv
+            switch $arg
+                case -e --edit
+                    command sudo $argv
+                    return
+                case '-*' '*=*'
+                case '*'
+                    break
+            end
+        end
+        command sudo --preserve-env=TERMINFO $argv
+    end
+end
+"##
+
+const BASHRC: str = r##"if [ -n "$BUNGUR_BASH_LOGIN" ]; then
+    if [ -z "$BUNGUR_BASH_NOPROFILE" ]; then
+        [ -r /etc/profile ] && . /etc/profile
+        if [ -r "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile"
+        elif [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login"
+        elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"
+        fi
+    fi
+elif [ -z "$BUNGUR_BASH_NORC" ]; then
+    [ -r /etc/bash.bashrc ] && . /etc/bash.bashrc
+    [ -r "${BUNGUR_BASH_RCFILE:-$HOME/.bashrc}" ] && . "${BUNGUR_BASH_RCFILE:-$HOME/.bashrc}"
+fi
+unset BUNGUR_BASH_LOGIN BUNGUR_BASH_NOPROFILE BUNGUR_BASH_NORC BUNGUR_BASH_RCFILE
+[ -r "$BUNGUR_SHELL_DIR/bash/hooks.bash" ] && . "$BUNGUR_SHELL_DIR/bash/hooks.bash"
+"##
+
+// Nushell reports its folder, its title and the marks around commands by itself.
+const NU_HOOKS: str = r##"def _bungur_has [name: string] { $name in ($env.BUNGUR_SHELL_FEATURES? | default "" | split row ",") }
+if (_bungur_has "path") and ($env.BUNGUR_BIN_DIR? | is-not-empty) and ($env.BUNGUR_BIN_DIR not-in $env.PATH) { $env.PATH = ($env.PATH | append $env.BUNGUR_BIN_DIR) }
+def --wrapped ssh [...args] {
+    if (_bungur_has "ssh-env") {
+        with-env { TERM: "xterm-256color" } { ^ssh -o "SetEnv COLORTERM=truecolor" -o "SendEnv TERM_PROGRAM TERM_PROGRAM_VERSION" ...$args }
+    } else { ^ssh ...$args }
+}
+def --wrapped sudo [...args] {
+    let options = ($args | take while {|x| ($x | into string | str starts-with "-") or ($x | into string | str contains "=") })
+    if (_bungur_has "sudo") and ($env.TERMINFO? | is-not-empty) and not ("-e" in $options or "--edit" in $options) { ^sudo --preserve-env=TERMINFO ...$args } else { ^sudo ...$args }
+}
+"##
+
+const ELVISH_HOOKS: str = r##"use platform
+use str
+var on = [(str:split , $E:BUNGUR_SHELL_FEATURES)]
+fn has {|name| has-value $on $name }
+fn tell {|text| print $text > /dev/tty }
+set edit:before-readline = (conj $edit:before-readline {||
+    tell "\e]7;file://"(platform:hostname)(str:replace ' ' '%20' (str:replace '%' '%25' $pwd))"\a\e]133;A\a"
+    if (has title) { tell "\e]2;"(tilde-abbr $pwd)"\a" }
+    if (has cursor:blink) { tell "\e[5 q" } elif (has cursor:steady) { tell "\e[6 q" }
+})
+set edit:after-readline = (conj $edit:after-readline {|line|
+    if (or (has cursor:blink) (has cursor:steady)) { tell "\e[0 q" }
+    if (has title) { tell "\e]2;"(str:replace "\n" ' ' $line)"\a" }
+    tell "\e]133;C\a"
+})
+set edit:after-command = (conj $edit:after-command {|done|
+    if (eq $done[error] $nil) { tell "\e]133;D;0\a" } else { tell "\e]133;D;1\a" }
+})
+if (and (has path) (not-eq $E:BUNGUR_BIN_DIR '')) {
+    if (not (has-value $paths $E:BUNGUR_BIN_DIR)) { set paths = [$@paths $E:BUNGUR_BIN_DIR] }
+}
+if (has ssh-env) {
+    edit:add-var ssh~ {|@args|
+        tmp E:TERM = xterm-256color
+        e:ssh -o 'SetEnv COLORTERM=truecolor' -o 'SendEnv TERM_PROGRAM TERM_PROGRAM_VERSION' $@args
+    }
+}
+if (and (has sudo) (not-eq $E:TERMINFO '')) {
+    edit:add-var sudo~ {|@args|
+        var edits = $false
+        for x $args {
+            if (or (eq $x -e) (eq $x --edit)) { set edits = $true; break }
+            if (not (or (str:has-prefix $x -) (str:contains $x =))) { break }
+        }
+        if $edits { e:sudo $@args } else { e:sudo --preserve-env=TERMINFO $@args }
+    }
+}
+"##

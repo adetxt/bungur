@@ -1,0 +1,745 @@
+/// What a key, a menu or the palette can do, and the key bindings that lead there.
+namespace bungur
+
+@derive(Copy, Eq, Show)
+pub enum FocusTo { Side(Dir), Next, Previous }
+
+/// The form text is copied or written in. `Mixed` puts plain and styled text on the clipboard together.
+@derive(Copy, Eq, Show)
+pub enum Form { Plain, Vt, Html, Mixed }
+
+@derive(Copy, Eq, Show)
+pub enum Extent { Scrollback, Screen, Selection }
+
+/// What happens to the file text was written to.
+@derive(Copy, Eq, Show)
+pub enum Handover { Copy, Paste, Open }
+
+/// How the moving end of a selection moves.
+@derive(Copy, Eq, Show)
+pub enum Grow { Left, Right, Up, Down, PageUp, PageDown, Home, End, LineStart, LineEnd, WordLeft, WordRight }
+
+@derive(Eq, Show)
+pub enum Action {
+    /// Known, but does nothing here; its key goes to the program.
+    None
+    /// Takes the key and does nothing.
+    Ignore
+    NewWindow, NewTab, CloseSurface, CloseTab, CloseOthers, CloseRight, CloseWindow, CloseAll, Quit
+    NextTab, PreviousTab, LastTab, GotoTab(u64), MoveTab(i64), TabToWindow, GotoWindow(bool)
+    NewSplit(Dir), Focus(FocusTo), Resize(Dir, u64), Equalize, Zoom
+    Copy(Form), Paste, PasteSelection, CopyUrl, CopyTitle, CopyPath, SelectAll
+    Find, FindNext, FindPrevious, FindText(str), FindSelection, EndFind
+    FontBy(f32), FontReset, FontSet(f32)
+    Clear, Reset, ScrollTop, ScrollBottom, ScrollPages(f32), ScrollLines(i64), ScrollRow(u64), ScrollSelection, JumpPrompt(i64)
+    AdjustSelection(Grow), WriteText(Extent, Handover, Form)
+    Readonly, MouseReporting
+    RenameTab, SetTabTitle(str), RenamePane, SetPaneTitle(str)
+    Palette, ToggleSidebar, Fullscreen, Maximize, FloatOnTop, SecureInput, Visibility, ResetSize, DefaultSize
+    Settings, EditConfig, ReloadConfig, CheckUpdates, About, Help, DefaultTerminal
+    NewGroup, LeaveGroup, SetTabColor(TabColor)
+    ReopenClosed(u64), ClearClosed, SaveWorkspace, OpenWorkspace, NewWorktree, Worktrees, QuickTerminal, RevealFolder
+    SendText(str)
+    PushKeys { table: str, once: bool }, PopKeys, ClearKeys, EndSequence
+}
+
+/// A key with its modifiers, in the shape bindings are compared in. `any` stands for every key.
+@derive(Copy, Eq, Show)
+pub struct Chord {
+    pub key: vt.Key
+    pub cmd: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub ctrl: bool = false
+    pub any: bool = false
+}
+
+/// A key binding: one chord, or several pressed in turn, and what they do.
+@derive(Eq, Show)
+pub struct Bind {
+    pub chords: Vec<Chord>
+    pub actions: Vec<Action>
+    /// What it does, as the config says it.
+    pub does: str = ""
+    /// The key table it belongs to; empty for the usual keys.
+    pub table: str = ""
+    pub global: bool = false
+    /// The key goes to the program when the action can't be done now.
+    pub performable: bool = false
+    /// The program gets the key as well.
+    pub passes: bool = false
+}
+
+/// US-layout pairs of a shifted character and the key it is on.
+const SHIFTED: str = "~`!1@2#3$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/"
+
+/// The unshifted key for `cp`, so `{` with Shift and `[` with Shift compare the same.
+pub fn base_key(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { return cp + 32u32 }
+    let i: u64 = 0
+    while i + 1 < SHIFTED.len() {
+        if SHIFTED.byte(i).to_u32() == cp { return SHIFTED.byte(i + 1).to_u32() }
+        i += 2
+    }
+    cp
+}
+
+/// The character that key `cp` types with Shift on a US keyboard.
+pub fn shifted_key(cp: u32) -> u32 {
+    if cp >= 97u32 && cp <= 122u32 { return cp - 32u32 }
+    let i: u64 = 0
+    while i + 1 < SHIFTED.len() {
+        if SHIFTED.byte(i + 1).to_u32() == cp { return SHIFTED.byte(i).to_u32() }
+        i += 2
+    }
+    cp
+}
+
+/// The chord for a pressed key.
+pub fn chord_of(key: vt.Key, mods: vt.KeyMods) -> Chord {
+    let k = if key is .Char(cp) && mods.shift { vt.Key.Char(base_key(cp)) } else { key }
+    Chord { key: k, cmd: mods.super_key, shift: mods.shift, alt: mods.alt, ctrl: mods.ctrl }
+}
+
+/// The chord as macOS menus write it, such as `⇧⌘D`.
+pub fn Chord.text(c: Chord) -> str {
+    let key: str = match c.key {
+        .Char(32) => "Space"
+        .Char(cp) => {
+            let s = ""
+            if std.text.Char.check(if cp >= 97u32 && cp <= 122u32 { cp - 32u32 } else { cp }) is .Some(ch) { std.text.push_char(mut s, ch) }
+            s
+        }
+        .Enter => "↩"
+        .Tab => "⇥"
+        .Backspace => "⌫"
+        .Escape => "⎋"
+        .Left => "←"
+        .Right => "→"
+        .Up => "↑"
+        .Down => "↓"
+        .Home => "↖"
+        .End => "↘"
+        .PageUp => "⇞"
+        .PageDown => "⇟"
+        .F(n) => "F${n}"
+        _ => "?"
+    }
+    "${if c.ctrl { "⌃" } else { "" }}${if c.alt { "⌥" } else { "" }}${if c.shift { "⇧" } else { "" }}${if c.cmd { "⌘" } else { "" }}$key"
+}
+
+/// Reads a key's name. Underscores don't count, so `arrow_left` and `ArrowLeft` are the same.
+fn named_key(name: str) -> Option<vt.Key> {
+    if name.len() == 1 || !name.contains("_") { if plain_name(name) is .Some(k) { return .Some(k) } }
+    let bare = name.replace("_", "")
+    if plain_name(bare) is .Some(k) { return .Some(k) }
+    for lead in ["numpad", "kp"] { if bare.starts_with(lead) && bare.len() > lead.len() && plain_name(bare[lead.len()..bare.len()].clone()) is .Some(k) { return .Some(k) } }
+    .None
+}
+
+fn plain_name(name: str) -> Option<vt.Key> {
+    let k = match name {
+        "enter" | "return" => vt.Key.Enter
+        "tab" => vt.Key.Tab
+        "backspace" => vt.Key.Backspace
+        "escape" | "esc" => vt.Key.Escape
+        "insert" => vt.Key.Insert
+        "delete" => vt.Key.Delete
+        "left" | "arrowleft" => vt.Key.Left
+        "right" | "arrowright" => vt.Key.Right
+        "up" | "arrowup" => vt.Key.Up
+        "down" | "arrowdown" => vt.Key.Down
+        "home" => vt.Key.Home
+        "end" => vt.Key.End
+        "pageup" => vt.Key.PageUp
+        "pagedown" => vt.Key.PageDown
+        "space" => vt.Key.Char(32u32)
+        "plus" | "add" => vt.Key.Char('+')
+        "equal" => vt.Key.Char('=')
+        "minus" | "subtract" => vt.Key.Char('-')
+        "multiply" => vt.Key.Char('*')
+        "comma" | "separator" => vt.Key.Char(',')
+        "period" | "decimal" => vt.Key.Char('.')
+        "slash" | "divide" => vt.Key.Char('/')
+        "backslash" => vt.Key.Char('\\')
+        "semicolon" => vt.Key.Char(';')
+        "quote" | "apostrophe" => vt.Key.Char('\'')
+        "bracketleft" | "leftbracket" => vt.Key.Char('[')
+        "bracketright" | "rightbracket" => vt.Key.Char(']')
+        "backquote" | "graveaccent" => vt.Key.Char('`')
+        "zero" => vt.Key.Char('0')
+        "one" => vt.Key.Char('1')
+        "two" => vt.Key.Char('2')
+        "three" => vt.Key.Char('3')
+        "four" => vt.Key.Char('4')
+        "five" => vt.Key.Char('5')
+        "six" => vt.Key.Char('6')
+        "seven" => vt.Key.Char('7')
+        "eight" => vt.Key.Char('8')
+        "nine" => vt.Key.Char('9')
+        _ => return function_or_char(name)
+    }
+    .Some(k)
+}
+
+fn function_or_char(name: str) -> Option<vt.Key> {
+    if name.len() >= 2 && name.len() <= 3 && name.byte(0) == 'f' {
+        let n = std.num.parse_u64(name[1..name.len()]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        return if n >= 1 && n <= 35 { .Some(vt.Key.F(n.to_u8())) } else { .None }
+    }
+    for lead in ["digit", "key"] {
+        if name.starts_with(lead) && name.len() == lead.len() + 1 { return .Some(vt.Key.Char(name.byte(lead.len()).to_u32())) }
+    }
+    if name.is_empty() { return .None }
+    let d = std.text.decode_char(name, 0)
+    if d.len != name.len() { return .None }
+    let cp: u32 = d.c
+    .Some(vt.Key.Char(cp))
+}
+
+/// Reads one step of a trigger, such as `super+shift+d`.
+pub fn parse_chord(text: str) -> Option<Chord> {
+    let t = std.text.ascii_lower_str(text.trim()).replace("physical:", "")
+    // A trailing `++` binds the plus key itself.
+    if t == "+" || t.ends_with("++") { t = "${t[0..t.len() - 1]}plus" }
+    let c = Chord { key: .Escape }
+    let parts = t.split("+")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if i + 1 == parts.len() {
+            if p == "catch_all" { c.any = true; return .Some(c) }
+            let .Some(k) = named_key(p) else { return .None }
+            c.key = k
+            // A binding written with the shifted character means the same press.
+            if k is .Char(cp) && base_key(cp) != cp {
+                c.key = .Char(base_key(cp))
+                c.shift = true
+            }
+            return .Some(c)
+        }
+        match p {
+            "super" | "cmd" | "command" => c.cmd = true
+            "shift" => c.shift = true
+            "alt" | "opt" | "option" => c.alt = true
+            "ctrl" | "control" => c.ctrl = true
+            _ => return .None
+        }
+    }
+    .None
+}
+
+fn dir_of(s: str) -> Option<Dir> {
+    match s {
+        "left" => .Some(Dir.Left)
+        "right" | "auto" => .Some(Dir.Right)
+        "up" => .Some(Dir.Up)
+        "down" => .Some(Dir.Down)
+        _ => .None
+    }
+}
+
+fn signed(s: str) -> i64 {
+    let v = std.num.parse_i64(s) catch { std.Malformed { .. } => return 0, std.Overflow { .. } => return 0 }
+    v
+}
+
+/// The text of a `text:` binding with its escapes read. An escape that makes no sense is kept as written.
+fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != '\\' || i + 1 >= s.len() {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let e = s.byte(i + 1)
+        i += 2
+        match e {
+            'n' => out.push_byte(10u8)
+            'r' => out.push_byte(13u8)
+            't' => out.push_byte(9u8)
+            'e' => out.push_byte(27u8)
+            '\\' | '"' | '\'' => out.push_byte(e)
+            'x' => {
+                if i + 2 <= s.len() && s.is_char_boundary(i + 2) && parse_color("${s[i..i + 2]}0000") is .Some(c) {
+                    out.push_byte(c.r)
+                    i += 2
+                } else { out.push_str("\\x") }
+            }
+            'u' => {
+                let close = s.find_from("}", i) catch { NotFound => 0 }
+                if i < s.len() && s.byte(i) == '{' && close > i && code_point(s[i + 1..close]) is .Some(ch) {
+                    let t = ""
+                    std.text.push_char(mut t, ch)
+                    out.push_str(t)
+                    i = close + 1
+                } else { out.push_str("\\u") }
+            }
+            _ => { out.push_byte('\\'); out.push_byte(e) }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn code_point(digits: str) -> Option<std.text.Char> {
+    if digits.is_empty() || digits.len() > 6 { return .None }
+    let v: u32 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10u32 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10u32 } else { return .None }
+        v = v * 16u32 + d
+    }
+    std.text.Char.check(v)
+}
+
+fn amount(arg: str, other: f32) -> f32 { real(arg, -10000.0, 10000.0) ?? other }
+
+fn write_action(from: Extent, arg: str) -> Option<Action> {
+    let parts = arg.split(",")
+    let to = match parts[0].trim() {
+        "copy" => Handover.Copy
+        "paste" => Handover.Paste
+        "open" => Handover.Open
+        _ => return .None
+    }
+    let form = if parts.len() > 1 && parts[1] == "vt" { Form.Vt } else if parts.len() > 1 && parts[1] == "html" { Form.Html } else { Form.Plain }
+    .Some(Action.WriteText(from, to, form))
+}
+
+fn grow_of(arg: str) -> Option<Grow> {
+    let g = match arg {
+        "left" => Grow.Left
+        "right" => Grow.Right
+        "up" => Grow.Up
+        "down" => Grow.Down
+        "page_up" => Grow.PageUp
+        "page_down" => Grow.PageDown
+        "home" => Grow.Home
+        "end" => Grow.End
+        "beginning_of_line" => Grow.LineStart
+        "end_of_line" => Grow.LineEnd
+        "left_word" => Grow.WordLeft
+        "right_word" => Grow.WordRight
+        _ => return .None
+    }
+    .Some(g)
+}
+
+/// Reads an action such as `new_split:right`. `.None` when there is no such action.
+pub fn parse_action(text: str) -> Option<Action> {
+    let at = text.find(":") catch { NotFound => text.len() }
+    let name = text[0..at].clone()
+    let arg = if at < text.len() { text[at + 1..text.len()].clone() } else { "" }
+    if terminal_action(name, arg) is .Some(found) { return found }
+    let a = match name {
+        "ignore" => Action.Ignore
+        "new_window" => Action.NewWindow
+        "new_tab" => Action.NewTab
+        "close_surface" => Action.CloseSurface
+        "close_tab" => match arg {
+            "other" => Action.CloseOthers
+            "right" => Action.CloseRight
+            _ => Action.CloseTab
+        }
+        "close_window" => Action.CloseWindow
+        "close_all_windows" => Action.CloseAll
+        "quit" => Action.Quit
+        "next_tab" => Action.NextTab
+        "previous_tab" => Action.PreviousTab
+        "last_tab" => Action.LastTab
+        "goto_tab" => Action.GotoTab(std.num.max(signed(arg), 1i64).to_u64())
+        "move_tab" => Action.MoveTab(signed(arg))
+        "move_tab_to_new_window" => Action.TabToWindow
+        "goto_window" => Action.GotoWindow(arg == "next")
+        "new_split" => { let .Some(d) = dir_of(if arg.is_empty() { "auto" } else { arg }) else { return .None }; Action.NewSplit(d) }
+        "goto_split" => match arg {
+            "next" => Action.Focus(.Next)
+            "previous" => Action.Focus(.Previous)
+            "top" => Action.Focus(FocusTo.Side(.Up))
+            "bottom" => Action.Focus(FocusTo.Side(.Down))
+            _ => { let .Some(d) = dir_of(arg) else { return .None }; Action.Focus(FocusTo.Side(d)) }
+        }
+        "resize_split" => {
+            let parts = arg.split(",")
+            let .Some(d) = dir_of(parts[0]) else { return .None }
+            Action.Resize(d, if parts.len() > 1 { std.num.max(signed(parts[1]), 1i64).to_u64() } else { 10 })
+        }
+        "equalize_splits" => Action.Equalize
+        "toggle_split_zoom" => Action.Zoom
+        "toggle_command_palette" => Action.Palette
+        "toggle_sidebar" => Action.ToggleSidebar
+        "toggle_fullscreen" => Action.Fullscreen
+        "toggle_maximize" => Action.Maximize
+        "toggle_window_float_on_top" => Action.FloatOnTop
+        "toggle_secure_input" => Action.SecureInput
+        "toggle_visibility" => Action.Visibility
+        "reset_window_size" => Action.ResetSize
+        "use_as_default_size" => Action.DefaultSize
+        "open_config" => if arg == "new_window" || arg == "os_open" { Action.EditConfig } else { Action.Settings }
+        "reload_config" => Action.ReloadConfig
+        "check_for_updates" => Action.CheckUpdates
+        "show_about" => Action.About
+        "show_help" => Action.Help
+        "make_default_terminal" => Action.DefaultTerminal
+        "prompt_tab_title" => Action.RenameTab
+        "prompt_surface_title" => Action.RenamePane
+        "set_tab_title" => Action.SetTabTitle(arg)
+        "set_surface_title" => Action.SetPaneTitle(arg)
+        "new_tab_group" => Action.NewGroup
+        "leave_tab_group" => Action.LeaveGroup
+        "undo" => Action.ReopenClosed(0)
+        "reopen_closed_window" => Action.ReopenClosed(std.num.max(signed(arg), 0i64).to_u64())
+        "clear_closed_windows" => Action.ClearClosed
+        "save_workspace" => Action.SaveWorkspace
+        "open_workspace" => Action.OpenWorkspace
+        "new_worktree" => Action.NewWorktree
+        "manage_worktrees" => Action.Worktrees
+        "toggle_quick_terminal" => Action.QuickTerminal
+        "activate_key_table" => Action.PushKeys { table: arg, once: false }
+        "activate_key_table_once" => Action.PushKeys { table: arg, once: true }
+        "deactivate_key_table" => Action.PopKeys
+        "deactivate_all_key_tables" => Action.ClearKeys
+        "end_key_sequence" => Action.EndSequence
+        // Angelly read these and did nothing with them.
+        "redo" | "inspector" | "toggle_tab_overview" | "toggle_window_decorations" | "toggle_background_opacity" | "prompt_window_title" | "set_window_title" | "show_gtk_inspector" | "show_on_screen_keyboard" | "cursor_key" | "crash" => Action.None
+        _ => return .None
+    }
+    .Some(move a)
+}
+
+/// The actions on one terminal. The outer `.None` means the name is not one of them.
+fn terminal_action(name: str, arg: str) -> Option<Option<Action>> {
+    let a = match name {
+        "text" => Action.SendText(unescape(arg))
+        "esc" => Action.SendText("\u{1b}$arg")
+        "csi" => Action.SendText("\u{1b}[$arg")
+        "copy_to_clipboard" => Action.Copy(match arg { "plain" => Form.Plain, "vt" => Form.Vt, "html" => Form.Html, _ => Form.Mixed })
+        "paste_from_clipboard" => Action.Paste
+        "paste_from_selection" => Action.PasteSelection
+        "copy_url_to_clipboard" => Action.CopyUrl
+        "copy_title_to_clipboard" => Action.CopyTitle
+        "select_all" => Action.SelectAll
+        "start_search" => Action.Find
+        "search" => Action.FindText(arg.clone())
+        "search_selection" => Action.FindSelection
+        "end_search" => Action.EndFind
+        "navigate_search" => if arg == "previous" { Action.FindPrevious } else { Action.FindNext }
+        "increase_font_size" => Action.FontBy(amount(arg, 1.0))
+        "decrease_font_size" => Action.FontBy(-amount(arg, 1.0))
+        "reset_font_size" => Action.FontReset
+        "set_font_size" => Action.FontSet(amount(arg, 13.0))
+        "clear_screen" => Action.Clear
+        "reset" => Action.Reset
+        "scroll_to_top" => Action.ScrollTop
+        "scroll_to_bottom" => Action.ScrollBottom
+        "scroll_to_selection" => Action.ScrollSelection
+        "scroll_to_row" => { let .Some(n) = whole(arg) else { return .Some(.None) }; Action.ScrollRow(n) }
+        "scroll_page_up" => Action.ScrollPages(-1.0)
+        "scroll_page_down" => Action.ScrollPages(1.0)
+        "scroll_page_fractional" => Action.ScrollPages(amount(arg, 0.0))
+        "scroll_page_lines" => Action.ScrollLines(signed(arg))
+        "jump_to_prompt" => Action.JumpPrompt(signed(arg))
+        "adjust_selection" => { let .Some(g) = grow_of(arg) else { return .Some(.None) }; Action.AdjustSelection(g) }
+        "write_scrollback_file" => return .Some(write_action(.Scrollback, arg))
+        "write_screen_file" => return .Some(write_action(.Screen, arg))
+        "write_selection_file" => return .Some(write_action(.Selection, arg))
+        "toggle_readonly" => Action.Readonly
+        "toggle_mouse_reporting" => Action.MouseReporting
+        _ => return .None
+    }
+    .Some(.Some(move a))
+}
+
+/// Where the trigger of a `trigger=action` line ends. The trigger may contain `=` itself.
+fn trigger_end(line: str) -> Option<u64> {
+    let from: u64 = 0
+    loop {
+        let at = line.find_from("=", from) catch { NotFound => return .None }
+        if at + 1 < line.len() && (line.byte(at + 1) == '+' || line.byte(at + 1) == '=') { from = at + 1 } else { return .Some(at) }
+    }
+}
+
+/// Applies a `keybind` value, replacing what its keys did before. False when it can't be read.
+pub fn add_bind(mut binds: Vec<Bind>, text: str) -> bool {
+    let line = text.trim()
+    if line.is_empty() { binds = default_binds(); return true }
+    if line == "clear" { binds.clear(); return true }
+    let table = ""
+    let first = line.find("=") catch { NotFound => line.len() }
+    let slash = line.find("/") catch { NotFound => line.len() }
+    if slash > 0 && slash < first && !line[0..slash].contains("+") && !line[0..slash].contains(">") {
+        table = line[0..slash].clone()
+        line = line[slash + 1..line.len()].clone()
+        if line.is_empty() { drop_binds(mut binds, { b => b.table == table }); return true }
+    }
+    let .Some(at) = trigger_end(line) else { return false }
+    let trigger = line[0..at].trim()
+    let does = line[at + 1..line.len()].trim()
+    if trigger == "chain" {
+        if binds.is_empty() || !table.is_empty() { return false }
+        let .Some(action) = parse_action(does) else { return false }
+        binds[binds.len() - 1].actions.push(move action)
+        return true
+    }
+    let b = Bind { chords: [], actions: [], does: does.clone(), table }
+    loop {
+        if trigger.starts_with("global:") { b.global = true } else if trigger.starts_with("performable:") { b.performable = true } else if trigger.starts_with("unconsumed:") { b.passes = true } else if !trigger.starts_with("all:") { break }
+        let colon = trigger.find(":") catch { NotFound => 0 }
+        trigger = trigger[colon + 1..trigger.len()].clone()
+    }
+    // `>` between two keys makes a sequence; on its own it is the key itself.
+    let keys_text = if trigger.len() > 1 { trigger.split(">") } else { [trigger.clone()].to_vec() }
+    for part in keys_text {
+        let .Some(c) = parse_chord(part) else { return false }
+        b.chords.push(c)
+    }
+    if b.chords.len() > 1 && b.global { return false }
+    let chords = b.chords.clone()
+    let set = b.table.clone()
+    if does == "unbind" { drop_binds(mut binds, { x => x.chords == chords && x.table == set }); return true }
+    let .Some(action) = parse_action(does) else { return false }
+    b.actions.push(move action)
+    drop_binds(mut binds, { x => x.chords == chords && x.table == set })
+    binds.push(move b)
+    true
+}
+
+fn drop_binds(mut binds: Vec<Bind>, hits: |Bind| -> bool) {
+    let i: u64 = 0
+    while i < binds.len() { if hits(binds[i]) { let _ = binds.try_remove(i) } else { i += 1 } }
+}
+
+/// Keys held back while a sequence may still come true, and the key tables in force.
+pub struct Matcher<T> { pub held: Vec<(Chord, T)> = [], pub tables: Vec<(str, bool)> = [] }
+
+@derive(Eq, Show)
+pub enum Outcome<T> {
+    Unbound
+    /// The key may start a sequence and is held.
+    Pending
+    /// The binding at this index.
+    Match(u64)
+    /// A sequence broke off: these were held, and the key itself is still to be handled.
+    Abort(Vec<T>)
+}
+
+/// The active key tables and the keys held so far, such as `⌃A ⌃B`.
+pub fn Matcher.label<T: std.Storable>(m: Matcher<T>) -> str {
+    let out: Vec<str> = []
+    for (name, _) in m.tables { out.push(name.clone()) }
+    let keys: Vec<str> = []
+    for (c, _) in m.held { keys.push(c.text()) }
+    if !keys.is_empty() { out.push(std.text.join(keys, " ")) }
+    std.text.join(out, " › ")
+}
+
+fn Chord.fits(c: Chord, want: Chord) -> bool {
+    if want.any { return c.cmd == want.cmd && c.shift == want.shift && c.alt == want.alt && c.ctrl == want.ctrl }
+    c == want
+}
+
+/// Looks `chord` up in the active tables, the latest first, and then in the usual keys.
+pub fn Matcher.press<T: std.Storable>(mut m: Matcher<T>, binds: [Bind], chord: Chord, move key: T) -> Outcome<T> {
+    let once = !m.tables.is_empty() && m.tables[m.tables.len() - 1].1
+    let sets: Vec<str> = []
+    for i in 0..m.tables.len() { sets.push(m.tables[m.tables.len() - 1 - i].0.clone()) }
+    sets.push("")
+    let found: Option<u64> = .None
+    let longer = false
+    let n = m.held.len()
+    for set in sets {
+        for i in 0..binds.len() {
+            if binds[i].global || binds[i].table != set || binds[i].chords.len() <= n { continue }
+            let hit = chord.fits(binds[i].chords[n])
+            for k in 0..n { if !m.held[k].0.fits(binds[i].chords[k]) { hit = false } }
+            if !hit { continue }
+            if binds[i].chords.len() > n + 1 { longer = true; continue }
+            // A key of its own beats `catch_all`.
+            if found is .Some(f) && !binds[f].chords[n].any { continue }
+            found = .Some(i)
+        }
+        if longer || found.is_some() { break }
+    }
+    if found is .Some(i) {
+        m.held.clear()
+        if once { let _ = try m.tables.pop() }
+        return .Match(i)
+    }
+    if longer { m.held.push((chord, move key)); return .Pending }
+    if n > 0 {
+        let out: Vec<T> = []
+        let held = std.mem.take(mut m.held)
+        for e in move held { out.push(e.1) }
+        return .Abort(out)
+    }
+    if once { let _ = try m.tables.pop() }
+    .Unbound
+}
+
+pub fn Matcher.reset<T>(mut m: Matcher<T>) { m.held.clear(); m.tables.clear() }
+
+/// The macOS bindings Angelly had, plus bungur's own for the sidebar and worktrees.
+const MAC_BINDS: str = r##"
+super+shift+,=reload_config
+super+,=open_config
+performable:super+c=copy_to_clipboard
+performable:super+v=paste_from_clipboard
+super++=increase_font_size:1
+super+==increase_font_size:1
+super+-=decrease_font_size:1
+super+0=reset_font_size
+shift+ctrl+super+j=write_screen_file:copy
+super+shift+j=write_screen_file:paste
+super+shift+alt+j=write_screen_file:open
+performable:shift+left=adjust_selection:left
+performable:shift+right=adjust_selection:right
+performable:shift+up=adjust_selection:up
+performable:shift+down=adjust_selection:down
+performable:shift+page_up=adjust_selection:page_up
+performable:shift+page_down=adjust_selection:page_down
+performable:shift+home=adjust_selection:home
+performable:shift+end=adjust_selection:end
+performable:shift+alt+left=adjust_selection:left_word
+performable:shift+alt+right=adjust_selection:right_word
+ctrl+shift+tab=previous_tab
+ctrl+tab=next_tab
+super+1=goto_tab:1
+super+2=goto_tab:2
+super+3=goto_tab:3
+super+4=goto_tab:4
+super+5=goto_tab:5
+super+6=goto_tab:6
+super+7=goto_tab:7
+super+8=goto_tab:8
+super+9=last_tab
+super+enter=toggle_fullscreen
+super+shift+enter=toggle_split_zoom
+super+shift+p=toggle_command_palette
+super+q=quit
+super+k=clear_screen
+super+a=select_all
+performable:super+shift+t=undo
+performable:super+z=undo
+performable:super+shift+z=redo
+super+home=scroll_to_top
+super+end=scroll_to_bottom
+super+page_up=scroll_page_up
+super+page_down=scroll_page_down
+performable:super+j=scroll_to_selection
+super+shift+up=jump_to_prompt:-1
+super+shift+down=jump_to_prompt:1
+super+n=new_window
+super+w=close_surface
+super+alt+w=close_tab:this
+super+shift+w=close_window
+super+shift+alt+w=close_all_windows
+super+t=new_tab
+super+shift+[=previous_tab
+super+shift+]=next_tab
+super+d=new_split:right
+super+shift+d=new_split:down
+super+[=goto_split:previous
+super+]=goto_split:next
+super+alt+up=goto_split:up
+super+alt+down=goto_split:down
+super+alt+left=goto_split:left
+super+alt+right=goto_split:right
+super+ctrl+up=resize_split:up,10
+super+ctrl+down=resize_split:down,10
+super+ctrl+left=resize_split:left,10
+super+ctrl+right=resize_split:right,10
+super+ctrl+==equalize_splits
+super+up=jump_to_prompt:-1
+super+down=jump_to_prompt:1
+super+f=start_search
+performable:super+e=search_selection
+performable:super+shift+f=end_search
+performable:escape=end_search
+performable:super+g=navigate_search:next
+performable:super+shift+g=navigate_search:previous
+super+ctrl+f=toggle_fullscreen
+super+shift+v=paste_from_selection
+super+right=text:\x05
+super+left=text:\x01
+super+backspace=text:\x15
+alt+left=esc:b
+alt+right=esc:f
+super+ctrl+s=toggle_sidebar
+super+shift+o=manage_worktrees
+"##
+
+const LINUX_BINDS: str = r##"
+ctrl+shift+,=reload_config
+ctrl+,=open_config
+ctrl+insert=copy_to_clipboard
+shift+insert=paste_from_selection
+performable:ctrl+shift+c=copy_to_clipboard
+performable:ctrl+shift+v=paste_from_clipboard
+ctrl++=increase_font_size:1
+ctrl+==increase_font_size:1
+ctrl+-=decrease_font_size:1
+ctrl+0=reset_font_size
+ctrl+shift+j=write_screen_file:paste
+ctrl+shift+alt+j=write_screen_file:open
+performable:shift+left=adjust_selection:left
+performable:shift+right=adjust_selection:right
+performable:shift+up=adjust_selection:up
+performable:shift+down=adjust_selection:down
+performable:shift+alt+left=adjust_selection:left_word
+performable:shift+alt+right=adjust_selection:right_word
+ctrl+shift+tab=previous_tab
+ctrl+tab=next_tab
+ctrl+shift+n=new_window
+ctrl+shift+w=close_tab:this
+ctrl+shift+q=quit
+alt+f4=close_window
+ctrl+shift+t=new_tab
+performable:ctrl+shift+left=previous_tab
+performable:ctrl+shift+right=next_tab
+performable:ctrl+page_up=previous_tab
+performable:ctrl+page_down=next_tab
+ctrl+shift+o=new_split:right
+ctrl+shift+e=new_split:down
+performable:ctrl+super+[=goto_split:previous
+performable:ctrl+super+]=goto_split:next
+performable:ctrl+alt+up=goto_split:up
+performable:ctrl+alt+down=goto_split:down
+performable:ctrl+alt+left=goto_split:left
+performable:ctrl+alt+right=goto_split:right
+performable:super+ctrl+shift+up=resize_split:up,10
+performable:super+ctrl+shift+down=resize_split:down,10
+performable:super+ctrl+shift+left=resize_split:left,10
+performable:super+ctrl+shift+right=resize_split:right,10
+shift+home=scroll_to_top
+shift+end=scroll_to_bottom
+shift+page_up=scroll_page_up
+shift+page_down=scroll_page_down
+shift+ctrl+up=jump_to_prompt:-1
+shift+ctrl+down=jump_to_prompt:1
+performable:shift+ctrl+page_up=move_tab:-1
+performable:shift+ctrl+page_down=move_tab:1
+performable:ctrl+shift+f=start_search
+performable:escape=end_search
+shift+ctrl+a=select_all
+performable:alt+1=goto_tab:1
+performable:alt+2=goto_tab:2
+performable:alt+3=goto_tab:3
+performable:alt+4=goto_tab:4
+performable:alt+5=goto_tab:5
+performable:alt+6=goto_tab:6
+performable:alt+7=goto_tab:7
+performable:alt+8=goto_tab:8
+performable:alt+9=last_tab
+ctrl+enter=toggle_fullscreen
+ctrl+shift+enter=toggle_split_zoom
+ctrl+shift+p=toggle_command_palette
+"##
+
+pub fn default_binds() -> Vec<Bind> {
+    let out: Vec<Bind> = []
+    let text = if termview.HostPlatform.current() == .MacOs { MAC_BINDS } else { LINUX_BINDS }
+    for line in text.lines() { if !line.is_empty() { let _ = add_bind(mut out, line) } }
+    out
+}

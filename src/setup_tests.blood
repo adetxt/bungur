@@ -1,0 +1,34 @@
+namespace bungur
+
+test "settings are replaced in place or added" {
+    assert with_setting("# mine\ntheme = A\nfont-size = 12\n", "theme", "B") == "# mine\ntheme = B\nfont-size = 12\n"
+    assert with_setting("font-size = 12\n", "theme", "B") == "font-size = 12\ntheme = B\n"
+    assert with_setting("", "theme", "B") == "theme = B\n"
+}
+
+test "paths expand" {
+    assert full_path("~/a", "/base", "/home/x") == "/home/x/a"
+    assert full_path("a/b", "/base", "/home/x") == "/base/a/b"
+    assert full_path("/a", "/base", "/home/x") == "/a"
+}
+
+test "config files layer, include each other and survive a loop" {
+    provide { std.sys.Host } {
+        try {
+            let t = std.r#test.TempDir.with_prefix("bungur")?
+            let root = t.path()
+            let p = Paths { home: "$root/home", data: "$root/data", themes: "" }
+            assert write_file("$root/home/Library/Application Support/com.adetxt.angelly/config", "theme = Night\nmacos-option-as-alt = left\nfont-size = 11\n")
+            assert write_file("$root/data/config", "font-size = 15\nconfig-file = more\n")
+            assert write_file("$root/data/more", "copy-on-select = true\nconfig-file = config\n")
+            let c = load_config(p, "\n[Night]\nbackground=#010203\n")
+            assert c.font_size == 15.0
+            assert c.option_as_alt == .Left
+            assert c.copy_on_select != .Never
+            assert c.colors.bg == hex(0x010203)
+            assert c.problems.len() == 1 && c.problems[0].contains("cycle")
+            assert load_config(Paths { home: "$root/home", data: "$root/none", themes: "" }, "").problems.len() == 1
+            t.close()?
+        } catch { std.sys.IoError { .. } => { assert false } }
+    }
+}

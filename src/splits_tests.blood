@@ -1,0 +1,78 @@
+namespace bungur
+
+fn area() -> Rect { Rect { x: 0.0, y: 0.0, w: 801.0, h: 401.0 } }
+
+fn laid(s: Splits) -> Vec<Placed> {
+    let panes: Vec<Placed> = []
+    let dividers: Vec<Divider> = []
+    s.layout(area(), mut panes, mut dividers)
+    panes
+}
+
+test "splitting puts the new pane on the asked side" {
+    let s = Splits.single(1)
+    assert s.insert(1, 2, .Right)
+    assert s.insert(2, 3, .Up)
+    assert s.panes() == [1u64, 3, 2].to_vec()
+    assert !s.insert(9, 4, .Left)
+}
+
+test "layout shares the space around the divider" {
+    let s = Splits.single(1)
+    assert s.insert(1, 2, .Right)
+    let p = laid(s)
+    assert p[0].rect == Rect { x: 0.0, y: 0.0, w: 400.0, h: 401.0 }
+    assert p[1].rect == Rect { x: 401.0, y: 0.0, w: 400.0, h: 401.0 }
+}
+
+test "removing a pane gives its space to the sibling" {
+    let s = Splits.single(1)
+    assert !s.remove(1)
+    assert s.insert(1, 2, .Right)
+    assert s.insert(2, 3, .Down)
+    assert s.remove(1)
+    assert s.panes() == [2u64, 3].to_vec()
+    assert laid(s)[0].rect.w == 801.0
+    assert s.remove(3)
+    assert s.panes() == [2u64].to_vec()
+    assert !s.remove(2)
+}
+
+test "removing after earlier removals never picks a dead node" {
+    let s = Splits.single(1)
+    for i in 2..12 { assert s.insert(i - 1, i, if i % 2 == 0 { .Right } else { .Down }) }
+    for i in 1..11 { assert s.remove(i) }
+    assert s.panes() == [11u64].to_vec()
+    assert laid(s)[0].rect == area()
+}
+
+test "neighbours follow the geometry" {
+    let s = Splits.single(1)
+    assert s.insert(1, 2, .Right)
+    assert s.insert(2, 3, .Down)
+    let p = laid(s)
+    assert neighbor(p, 1, .Right) == .Some(2)
+    assert neighbor(p, 3, .Left) == .Some(1)
+    assert neighbor(p, 2, .Down) == .Some(3)
+    assert neighbor(p, 1, .Left) is .None
+}
+
+test "equalize weighs panes along one direction" {
+    let s = Splits.single(1)
+    assert s.insert(1, 2, .Right)
+    assert s.insert(2, 3, .Right)
+    s.equalize()
+    let p = laid(s)
+    assert p[0].rect.w >= 265.0 && p[0].rect.w <= 268.0
+    assert p[2].rect.w >= 265.0 && p[2].rect.w <= 268.0
+}
+
+test "nudge moves the innermost divider and stays in range" {
+    let s = Splits.single(1)
+    assert !s.nudge(1, .Right, 10.0, area())
+    assert s.insert(1, 2, .Right)
+    assert s.nudge(1, .Right, 80.0, area())
+    assert laid(s)[0].rect.w > 470.0
+    for _ in 0..50 { let _ = s.nudge(1, .Right, 80.0, area()) }
+    assert laid(s)[1].rect.w >= 9.0 && laid(s)[1].rect.w <= 11.0
+}

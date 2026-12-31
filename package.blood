@@ -1,0 +1,32 @@
+/// Bungur: a native terminal with a tab sidebar, tab groups and worktrees (`bungur.main`).
+Package {
+    name: "bungur"
+    version: "0.1.0"
+    src: "src"
+    entry: "bungur.main"
+    deps: [
+        Dep { name: "termview", source: .Path { path: "vendor/termview" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "vt", source: .Path { path: "vendor/vt" } }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["tcgetpgrp", "bungur_mac_*", "bungur_linux_*"]
+        common: Link { include_dirs: ["native"] }
+        macos: Link {
+            c_sources: ["native/mac.m", "native/linux.c"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Carbon", "Foundation", "UniformTypeIdentifiers"]
+        }
+        linux: Link {
+            c_sources: ["native/stub.c", "native/linux.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
+            libs: ["dbus-1", "xcb"]
+        }
+    }
+}

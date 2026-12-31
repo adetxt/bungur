@@ -1,0 +1,119 @@
+/// Keys and typed text on their way to a program.
+///
+/// The window library reports a plain letter only as the text it types. `App.typed_key` turns such text back
+/// into the key press it came from, so that key bindings and programs that ask for exact keys see it. That
+/// event is an `EV_TEXT` whose `b` is the character, and whose `a` holds the character that the key gives
+/// without Shift, with one more than the macOS key code above `KEY_CODE`.
+namespace bungur
+
+const KEY_CODE: i32 = 2_097_152
+
+const NATIVE_SHIFT: i32 = 1
+const NATIVE_OPTION: i32 = 2
+
+/// What macOS says about the key event it handled last.
+@derive(Copy)
+struct NativeKey { pub code: i32, pub plain: u32, pub shifted: u32, pub typed: u32, pub flags: i32 }
+
+fn native_key() -> Option<NativeKey> needs { Mac } {
+    let k = Vec.filled<i32>(5, 0i32)
+    if Mac.key(mut k) != 1i32 { return .None }
+    .Some(NativeKey { code: k[0], plain: k[1].to_u32(), shifted: k[2].to_u32(), typed: k[3].to_u32(), flags: k[4] })
+}
+
+/// The number pad's key with macOS key code `code`.
+pub fn pad_key(code: i32) -> Option<vt.KeypadKey> {
+    match code {
+        65 => .Some(vt.KeypadKey.Decimal)
+        67 => .Some(vt.KeypadKey.Multiply)
+        69 => .Some(vt.KeypadKey.Add)
+        75 => .Some(vt.KeypadKey.Divide)
+        76 => .Some(vt.KeypadKey.Enter)
+        78 => .Some(vt.KeypadKey.Subtract)
+        81 => .Some(vt.KeypadKey.Equal)
+        82 => .Some(vt.KeypadKey.Digit0)
+        83 => .Some(vt.KeypadKey.Digit1)
+        84 => .Some(vt.KeypadKey.Digit2)
+        85 => .Some(vt.KeypadKey.Digit3)
+        86 => .Some(vt.KeypadKey.Digit4)
+        87 => .Some(vt.KeypadKey.Digit5)
+        88 => .Some(vt.KeypadKey.Digit6)
+        89 => .Some(vt.KeypadKey.Digit7)
+        91 => .Some(vt.KeypadKey.Digit8)
+        92 => .Some(vt.KeypadKey.Digit9)
+        _ => .None
+    }
+}
+
+/// The key press behind a character that was typed, or `.None` for text that an input method made.
+fn App.typed_key(a: App, ev: ui.engine.HostEvent, text: str) -> Option<ui.engine.HostEvent> needs { Mac } {
+    let out = ev
+    if ev.kind == ui.engine.EV_COMMIT {
+        if (ev.mods & ui.engine.COMMIT_COMPOSED) != 0u32 || text.is_empty() { return .None }
+        let first = std.text.decode_char(text, 0)
+        if first.len != text.len() { return .None }
+        out.kind = ui.engine.EV_TEXT
+        out.b = first.c.to_i32()
+        out.a = 0i32
+    }
+    if out.kind != ui.engine.EV_TEXT || out.b < 32i32 || out.b == 127i32 { return .None }
+    let typed = out.b.to_u32()
+    if !a.headless && native_key() is .Some(k) && k.typed == typed && k.plain >= 32u32 {
+        out.a = k.plain.to_i32() + (k.code + 1i32) * KEY_CODE
+        out.mods = (out.mods & ui.engine.MOD_REPEAT) + (if (k.flags & NATIVE_SHIFT) != 0i32 { 2u32 } else { 0u32 }) + (if (k.flags & NATIVE_OPTION) != 0i32 { 4u32 } else { 0u32 })
+    } else if out.a == 0i32 { out.a = (if (out.mods & 2u32) != 0u32 { base_key(typed) } else { typed }).to_i32() }
+    .Some(out)
+}
+
+/// The chord of a key press that typed a character.
+fn typed_chord(ev: ui.engine.HostEvent) -> Chord {
+    let mods = termview.mods_from_host(ev.mods)
+    // An Option that went into making the character is no part of the chord.
+    let plain = (ev.a % KEY_CODE).to_u32()
+    Chord { key: .Char(base_key(plain)), cmd: false, shift: mods.shift, alt: mods.alt, ctrl: false }
+}
+
+/// What `ev` means to a program, for the keys that the terminal package does not tell apart.
+fn App.exact_key(a: App, ev: ui.engine.HostEvent) -> Option<vt.KeyEvent> needs { Mac } {
+    let mods = termview.mods_from_host(ev.mods)
+    let action = if (ev.mods & ui.engine.MOD_REPEAT) != 0u32 { vt.KeyAction.Repeat } else { vt.KeyAction.Press }
+    if ev.kind == ui.engine.EV_TEXT {
+        let typed = ev.b.to_u32()
+        let plain = (ev.a % KEY_CODE).to_u32()
+        let key = if pad_key(ev.a / KEY_CODE - 1i32) is .Some(k) { vt.Key.Keypad(k) } else { vt.Key.Char(if plain == 0u32 { typed } else { plain }) }
+        let s = ""
+        if std.text.Char.check(typed) is .Some(c) { std.text.push_char(mut s, c) }
+        return .Some(vt.KeyEvent { key, mods, action, text: s, shifted_key: if mods.shift && typed != plain { .Some(typed) } else { .None } })
+    }
+    if ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_KEY_UP { return .None }
+    let .Some(named) = termview.key_from_host(ev.a, mods) else { return .None }
+    let out = vt.KeyEvent { key: named, mods, action: if ev.kind == ui.engine.EV_KEY_UP { .Release } else { action } }
+    if on_mac() && !a.headless {
+        if pad_key(ev.b) is .Some(k) { out.key = .Keypad(k) }
+        if mods.alt { out.mods.alt_side = if Mac.right_option() != 0i32 { .Right } else { .Left } }
+        if mods.shift && named is .Char(cp) && native_key() is .Some(k) && k.plain == cp && k.shifted != cp && k.shifted >= 32u32 { out.shifted_key = .Some(k.shifted) }
+    } else if mods.shift && named is .Char(cp) && shifted_key(cp) != cp { out.shifted_key = .Some(shifted_key(cp)) }
+    if named == .Char(' ') && !mods.ctrl && !mods.alt && !mods.super_key { out.text = " " }
+    .Some(out)
+}
+
+/// The text that an input method made, without control characters.
+pub fn composed_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if u == 10u32 || !(u < 32u32 || (u >= 127u32 && u < 160u32)) { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// Whether the Option key that is held makes Alt chords instead of characters.
+fn App.option_is_alt(a: App) -> bool needs { Mac } {
+    if !on_mac() || (a.held_mods & 4u32) == 0u32 { return false }
+    match a.cfg.option_as_alt {
+        .None => false
+        .Both => true
+        .Left => Mac.right_option() == 0i32
+        .Right => Mac.right_option() != 0i32
+    }
+}

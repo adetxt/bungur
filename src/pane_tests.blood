@@ -1,0 +1,43 @@
+namespace bungur
+
+fn cells(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in text.chars() { let s = ""; std.text.push_char(mut s, c); out.push(s) }
+    out
+}
+
+test "colours are mixed by share" {
+    assert mix(vt.Rgb { r: 0u8, g: 100u8, b: 200u8 }, vt.Rgb { r: 100u8, g: 100u8, b: 0u8 }, 0.5) == vt.Rgb { r: 50u8, g: 100u8, b: 100u8 }
+}
+
+test "a finished command is described" {
+    assert finish_words(.Some(2i32), 75_000_000_000) == ("Command Failed", "Exited with code 2 after 1m 15s.")
+    assert finish_words(.Some(0i32), 9_400_000_000) == ("Command Succeeded", "Command took 9s.")
+}
+
+test "a link line finds its match and keeps its action" {
+    let .Some(m) = link_matcher("regex:[A-Z]{2,}-[0-9]+,action:new_tab") else { assert false; return }
+    assert m.run == "new_tab"
+    let line = cells("fix ABC-123 now")
+    assert m.at(line, 5) == .Some((4, 11, "ABC-123"))
+    assert m.at(line, 12) is .None
+    assert link_matcher("ABC") is .None
+    assert link_matcher("regex:(") is .None
+}
+
+test "an early exit explains itself" {
+    let s = failure_note("nothere", 12_000_000, 127i32, 3, true)
+    assert s.contains("━━━") && s.contains("nothere") && s.contains("12 ms") && s.contains("127")
+}
+
+test "the new settings are read" {
+    let c = Config {}
+    c.apply("adjust-cell-height = 10%\nadjust-cell-width = 2\nmouse-scroll-multiplier = precision:0.5,discrete:2\nscroll-to-bottom = no-keystroke,output\nshell-integration-features = no-cursor,ssh-env\nbold-color = #ff0000\nresize-overlay-duration = 1s\nlink = regex:a\nlink = regex:b\n")
+    assert c.problems.is_empty()
+    assert c.cell_height.apply(20.0) == 22.0 && c.cell_width.apply(8.0) == 10.0
+    assert c.scroll_fine == 0.5 && c.scroll_lines == 2.0
+    assert !c.follow_keys && c.follow_output
+    assert !c.shell_features.cursor && c.shell_features.ssh_env && c.shell_features.title
+    assert c.bold == .Fixed(vt.Rgb { r: 255u8, g: 0u8, b: 0u8 })
+    assert c.links.len() == 2 && c.size_note_seconds == 1.0
+}

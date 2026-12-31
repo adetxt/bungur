@@ -1,0 +1,194 @@
+namespace bungur
+
+/// Applies settings as a file would.
+fn Config.apply(mut c: Config, text: str) { c.take(settings_of(text, "")) }
+
+fn chord(s: str) -> Chord { parse_chord(s) ?? Chord { key: .F(35u8) } }
+
+/// What pressing `keys` one after another ends in.
+fn act(c: Config, keys: str) -> Action {
+    let m: Matcher<u64> = Matcher {}
+    for k in keys.split(" ") {
+        match m.press(c.binds, chord(k), 0) {
+            .Match(i) => return c.binds[i].actions[0].clone()
+            .Pending => {}
+            _ => return .None
+        }
+    }
+    .None
+}
+
+test "pairs skip comments and keep = in values" {
+    let p = config_pairs("# note\n\n font-size = 14\nkeybind = super+t=new_tab\ntitle = \"a b\"\nempty =\n")
+    assert p.len() == 4
+    assert p[0].0 == "font-size" && p[0].1 == "14"
+    assert p[1].1 == "super+t=new_tab"
+    assert p[2].1 == "a b"
+    assert p[3].1 == ""
+}
+
+test "the Angelly config in use today reads cleanly" {
+    let c = Config {}
+    c.apply("theme = Ayu\nmacos-option-as-alt = left\nauto-update = check\n")
+    assert c.problems.is_empty()
+    assert c.option_as_alt == .Left
+}
+
+test "bad values are reported and leave the default" {
+    let c = Config {}
+    c.apply("font-size = big\nbackground = nope\ncursor-style = wavy\nkeybind = super+t=make_tea\n")
+    assert c.problems.len() == 4
+    assert c.font_size == 13.0
+}
+
+test "colours parse in every spelling" {
+    assert parse_color("GhostWhite") == parse_color("ghost white")
+    assert parse_color("ghost white") == .Some(hex(0xf8f8ff))
+    assert parse_color("snow") == .Some(hex(0xfffafa))
+    assert parse_color("rgb:ff/00/80") == .Some(hex(0xff0080)) && parse_color("rgb:f/f/f") == .Some(hex(0xffffff))
+    assert parse_color("rgbi:1.0/0/0.5") == .Some(hex(0xff007f))
+    assert parse_color("#ffffffffffff") == .Some(hex(0xffffff))
+    assert parse_color("notacolor") is .None && parse_color("") is .None && parse_color("ow") is .None
+    assert parse_color("#0b0e14") == .Some(vt.Rgb { r: 11u8, g: 14u8, b: 20u8 })
+    assert parse_color("0B0E14") == parse_color("#0b0e14")
+    assert parse_color("#fff") == .Some(vt.Rgb { r: 255u8, g: 255u8, b: 255u8 })
+    assert parse_color("#12") is .None
+    assert parse_color("#gggggg") is .None
+}
+
+test "themes come out of the pack and single colours win" {
+    let pack = "\n[One]\nbackground = #111111\npalette = 1=#ff0000\n[Two]\nbackground = #eeeeee\n"
+    assert theme_names(pack) == ["One", "Two"].to_vec()
+    let c = Config {}
+    c.apply(find_theme(pack, "One") ?? "")
+    c.apply("foreground = #222222\n")
+    assert c.colors.bg == hex(0x111111)
+    assert c.colors.ansi[1] == hex(0xff0000)
+    assert c.colors.fg == hex(0x222222)
+    assert c.colors.is_dark()
+    assert find_theme(pack, "Two") == .Some("background = #eeeeee")
+    assert find_theme(pack, "Three") is .None
+}
+
+test "an empty value takes back what came before, and a key alone turns a switch on" {
+    let c = Config {}
+    c.apply("font-size = 20\nfont-size =\nlink-url = false\nlink-url\nfocus-follows-mouse = maybe\nmade-up = 1\n")
+    assert c.font_size == 13.0 && c.link_url
+    assert c.problems == ["made-up: unknown field", "focus-follows-mouse: can't use \"maybe\""].to_vec()
+}
+
+test "old names still work" {
+    let c = Config {}
+    c.apply("bold-is-bright\ncursor-invert-fg-bg = true\nselection-invert-fg-bg = false\nbackground-blur-radius = 0\nscrollback-limit = 0x7D0\n")
+    assert c.problems.is_empty()
+    assert c.bold == BoldInk.Bright && c.colors.cursor is .None && c.colors.cursor_text is .None && c.colors.selection is .Some(_)
+    assert !c.blur && c.scrollback == .Bytes(2_000)
+}
+
+test "measures take a value for each side and every line can be moved" {
+    let c = Config {}
+    c.apply("window-padding-x = 4,6\nwindow-padding-y = 3\nwindow-padding-balance = equal\nadjust-font-baseline = 2\nadjust-cursor-height = 50%\nadjust-strikethrough-thickness = -1\ncursor-style = block_hollow\n")
+    assert c.problems.is_empty()
+    assert c.pad_x == Sides { from: 4.0, to: 6.0 } && c.pad_y == Sides { from: 3.0, to: 3.0 } && c.pad_balance
+    assert c.lines.baseline.points == 2.0 && c.lines.cursor_height.share == 0.5 && c.lines.strike.points == -1.0
+    assert c.cursor_shape == vt.CursorShape.Block && c.cursor_hollow
+}
+
+test "the whole palette, more fonts and variables can be set" {
+    let c = Config {}
+    c.apply("palette = 0x10=red\npalette = 3=#010203\nfont-family = A\nfont-family = B\nfont-family-bold = C\nenv = X=1\nenv = Y=2\nenv = X=3\nenv = Y\ncopy-on-select = both\n")
+    assert c.problems.is_empty()
+    assert c.palette == [(16u8, hex(0xff0000))].to_vec() && c.colors.ansi[3] == hex(0x010203)
+    assert c.font_family == "A" && c.font_fallbacks == ["B"].to_vec() && c.font_bold == "C"
+    assert c.env == [("X", "3")].to_vec() && c.copy_on_select == .Both
+}
+
+test "a light and dark pair picks the dark theme" {
+    assert theme_name("light:Day,dark:Night") == .Some("Night")
+    assert theme_name("Ayu") == .Some("Ayu")
+    assert theme_name("dark:Night") is .None
+}
+
+test "chords compare the same however shift is written" {
+    assert chord("super+shift+[") == chord("cmd+{")
+    assert chord("super+D") == chord("super+d")
+    assert chord("super++") == chord("super+shift+equal")
+    assert chord_of(.Char('{'), vt.KeyMods { shift: true, super_key: true }) == chord("super+shift+[")
+    assert parse_chord("hyper+a") is .None
+}
+
+test "defaults cover the everyday keys" {
+    let c = Config {}
+    if !on_mac() {
+        assert act(c, "ctrl+shift+t") == Action.NewTab
+        assert act(c, "ctrl+shift+e") == Action.NewSplit(.Down)
+        assert act(c, "ctrl+=") == Action.FontBy(1.0)
+        assert act(c, "alt+7") == Action.GotoTab(7)
+        return
+    }
+    assert act(c, "super+t") == Action.NewTab
+    assert act(c, "super+shift+d") == Action.NewSplit(.Down)
+    assert act(c, "super+ctrl+left") == Action.Resize(.Left, 10)
+    assert act(c, "super+equal") == Action.FontBy(1.0)
+    assert act(c, "super+7") == Action.GotoTab(7)
+    assert act(c, "super+ctrl+s") == Action.ToggleSidebar
+}
+
+test "every default line is understood" {
+    let n: u64 = 0
+    for line in MAC_BINDS.lines() { if !line.is_empty() { n += 1; assert add_bind(mut [], line) } }
+    assert n > 60
+    for line in LINUX_BINDS.lines() { if !line.is_empty() { assert add_bind(mut [], line) } }
+}
+
+test "sequences wait for their last key" {
+    let c = Config {}
+    c.apply("keybind = ctrl+a>n=new_window\nkeybind = ctrl+a>ctrl+t=new_tab\n")
+    assert c.problems.is_empty()
+    assert act(c, "ctrl+a n") == Action.NewWindow
+    assert act(c, "ctrl+a ctrl+t") == Action.NewTab
+    let m: Matcher<u64> = Matcher {}
+    assert m.press(c.binds, chord("ctrl+a"), 7) is .Pending
+    // A key that ends no sequence gives the held ones back.
+    let .Abort(held) = m.press(c.binds, chord("x"), 8) else { assert false; return }
+    assert held == [7u64].to_vec()
+}
+
+test "a chain does several things and a table only counts while it is on" {
+    let c = Config {}
+    c.apply("keybind = clear\nkeybind = ctrl+j=new_tab\nkeybind = chain=toggle_sidebar\nkeybind = move/h=goto_split:left\nkeybind = performable:super+c=copy_to_clipboard\n")
+    assert c.problems.is_empty()
+    assert c.binds[0].actions.len() == 2
+    assert act(c, "h") == Action.None
+    let m: Matcher<u64> = Matcher {}
+    m.tables.push(("move", false))
+    assert m.press(c.binds, chord("h"), 0) is .Match(1)
+    assert c.binds[2].performable
+}
+
+test "user bindings replace, unbind and clear" {
+    let c = Config {}
+    c.apply("keybind = super+t=new_window\nkeybind = super+d=unbind\nkeybind = ctrl+x=text:a\\x1b\\n\n")
+    assert act(c, "super+t") == Action.NewWindow
+    assert act(c, "super+d") == Action.None
+    assert act(c, "ctrl+x") == Action.SendText("a\u{1b}\n")
+    c.apply("keybind = clear\n")
+    assert c.binds.is_empty()
+}
+
+test "chords read like macOS menus" {
+    assert chord("super+shift+d").text() == "⇧⌘D"
+    assert chord("ctrl+tab").text() == "⌃⇥"
+}
+
+test "command palette lines name actions that exist" {
+    for x in default_commands() { assert parse_action(x.action) is .Some(_) }
+}
+
+test "options Angelly reads are read the same way" {
+    let c = Config {}
+    c.apply("macos-titlebar-style = tabs\nclipboard-read = deny\nquick-terminal-position = left\nquick-terminal-size = 40%\nright-click-action = paste\nquit-after-last-window-closed = true\nmacos-auto-secure-input = false\n")
+    assert c.problems.is_empty()
+    assert c.title_style == .Tabs && c.clipboard_read == .Deny && c.right_click == .Paste
+    assert c.quick.edge == .Left && c.quit_after_last && !c.auto_secure
+}

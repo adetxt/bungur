@@ -1,0 +1,25 @@
+namespace bungur
+
+const FILES: str = "[Desktop Entry]\nType=Application\nName=Files\\sand more\nExec=\"/opt/my files/run\" --new %U\nIcon=files\nMimeType=inode/directory;application/x-zip;\nOnlyShowIn=GNOME;\n[Desktop Action x]\nName=Other\nExec=other\n"
+
+test "a desktop entry gives its command" {
+    let .Some(e) = parse_entry("files.desktop", "/a/files.desktop", FILES) else { assert false; return }
+    assert e.name == "Files and more"
+    assert e.command("/tmp/a b") == ["/opt/my files/run", "--new", "file:///tmp/a%20b/"]
+    assert e.opens_folders(["GNOME"]) && !e.opens_folders(["KDE"])
+}
+
+test "a command without a place for the folder gets it last" {
+    let e = DesktopEntry { name: "Code", exec: "code \"a\\$$b\" 100%% %i", icon: "code" }
+    assert e.command("/x") == ["code", "a$$b", "100%", "--icon", "code", "/x"]
+}
+
+test "entries that can't be started are left out" {
+    assert parse_entry("a", "a", "[Desktop Entry]\nType=Link\nName=A\nExec=a\n") is .None
+    assert parse_entry("a", "a", "[Desktop Entry]\nType=Application\nName=A\n") is .None
+}
+
+test "the default opener is read from its own group" {
+    assert default_opener("[Added Associations]\ninode/directory=no.desktop\n[Default Applications]\ninode/directory=nautilus.desktop;x.desktop;\n") == "nautilus.desktop"
+    assert default_opener("") == ""
+}

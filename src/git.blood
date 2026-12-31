@@ -1,0 +1,33 @@
+/// Git worktrees.
+namespace bungur
+
+@derive(Eq, Show)
+pub struct Worktree { pub path: str = "", pub branch: str = "", pub main: bool = false, pub bare: bool = false, pub locked: bool = false, pub missing: bool = false }
+
+/// Reads `git worktree list --porcelain -z`. The first one is the main checkout.
+pub fn parse_worktrees(text: str) -> Vec<Worktree> {
+    let out: Vec<Worktree> = []
+    for field in text.split("\0") {
+        if field.starts_with("worktree ") {
+            out.push(Worktree { path: field[9..field.len()].clone(), main: out.is_empty() })
+            continue
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1
+        if field.starts_with("branch refs/heads/") { out[last].branch = field[18..field.len()].clone() }
+        if field == "bare" { out[last].bare = true }
+        if field == "locked" || field.starts_with("locked ") { out[last].locked = true }
+        if field == "prunable" || field.starts_with("prunable ") { out[last].missing = true }
+    }
+    out
+}
+
+/// Runs git in `folder`; a failure is git's own message.
+pub fn git(folder: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let all = ["-C", folder.clone()].to_vec()
+    for a in args { all.push(a.clone()) }
+    let .Some(r) = run_tool("/usr/bin/git", all, "/", 600, 8_388_608) else { return .Err("Couldn't run Git. Install Git and try again.") }
+    if r.code == 0i32 { return .Ok(r.out) }
+    let why = r.err.trim()
+    .Err(if why.is_empty() { "Git couldn't complete the operation (exit ${r.code})." } else { why })
+}

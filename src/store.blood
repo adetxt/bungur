@@ -1,0 +1,148 @@
+/// What bungur keeps between runs: open windows, recently closed ones, and the sidebar's state.
+namespace bungur
+
+@derive(std.Json, Eq, Show)
+pub struct SavedNode {
+    pub split: bool = false
+    pub beside: bool = false
+    pub ratio: f64 = 0.5
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub cwd: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SavedTab {
+    pub title: str = ""
+    pub color: str = "None"
+    pub group: u64 = 0
+    /// Which pane had the keys, counted in reading order.
+    pub focus: u64 = 0
+    pub nodes: Vec<SavedNode> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SavedGroup { pub id: u64 = 0, pub name: str = "", pub color: str = "Blue", pub collapsed: bool = false }
+
+@derive(std.Json, Eq, Show)
+pub struct SavedWindow {
+    pub title: str = ""
+    pub w: f64 = 900.0
+    pub h: f64 = 600.0
+    /// Its place on the screen, when that was known.
+    pub placed: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub selected: u64 = 0
+    /// Seconds since 1970, for windows in the closed list.
+    pub closed_at: i64 = 0
+    pub tabs: Vec<SavedTab> = []
+    pub groups: Vec<SavedGroup> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SavedState {
+    pub version: u64 = 1
+    pub sidebar: bool = true
+    pub sidebar_width: f64 = 220.0
+    pub worktree_root: str = ""
+    /// Whether the sidebar shows the AI quota rings.
+    pub tracker: bool = true
+    /// Whether the new-tab button sits in the title bar while tabs run across the top.
+    pub plus_in_title: bool = false
+    /// The application the title bar's button opens folders in.
+    pub opener: str = ""
+    pub secure: bool = false
+    /// The version the user chose to skip.
+    /// Unix seconds of the last finished check.
+    pub last_check: i64 = 0
+    /// Whether Shortcuts was given permission for good.
+    pub shortcuts: bool = false
+    /// The size new windows open in, once one was chosen; 0 means the usual size.
+    pub first_w: f64 = 0.0
+    pub first_h: f64 = 0.0
+    pub windows: Vec<SavedWindow> = []
+    pub closed: Vec<SavedWindow> = []
+}
+
+pub const MAX_CLOSED: u64 = 20
+const MAX_TABS: u64 = 256
+const MAX_NODES: u64 = 255
+
+/// Flattens a tab's splits with node 0 as the root; `cwd` gives each pane's folder.
+pub fn save_splits(s: Splits, cwd: |u64| -> str) -> Vec<SavedNode> {
+    let out: Vec<SavedNode> = []
+    let _ = save_node(s, s.root, mut out, cwd)
+    out
+}
+
+fn save_node(s: Splits, at: u64, mut out: Vec<SavedNode>, cwd: |u64| -> str) -> u64 {
+    let slot = out.len()
+    out.push(SavedNode {})
+    match s.nodes[at] {
+        .Leaf { pane } => out[slot].cwd = cwd(pane)
+        .Split { beside, ratio, a, b } => {
+            let na = save_node(s, a, mut out, cwd)
+            let nb = save_node(s, b, mut out, cwd)
+            out[slot] = SavedNode { split: true, beside, ratio: ratio.to_f64(), a: na, b: nb }
+        }
+    }
+    slot
+}
+
+/// Rebuilds splits, asking `open` for a pane in each saved folder. A damaged tree gives `.None`:
+/// children must come after their parent, which also rules out cycles.
+pub fn load_splits(nodes: [SavedNode], open: |str| -> u64) -> Option<Splits> {
+    if nodes.len() == 0 || nodes.len() > MAX_NODES { return .None }
+    let used: Vec<u64> = Vec.filled<u64>(nodes.len(), 0)
+    for i in 0..nodes.len() {
+        if !nodes[i].split { continue }
+        let (a, b) = (nodes[i].a, nodes[i].b)
+        if a <= i || b <= i || a >= nodes.len() || b >= nodes.len() || a == b { return .None }
+        used[a] += 1
+        used[b] += 1
+    }
+    for i in 1..nodes.len() { if used[i] != 1 { return .None } }
+    let s = Splits { nodes: [] }
+    for n in nodes {
+        if n.split {
+            let r = n.ratio.to_f32()
+            let ratio: f32 = if std.f32.is_finite(r) { std.num.clamp(r, 0.01, 0.99) } else { 0.5 }
+            s.nodes.push(Node.Split { beside: n.beside, ratio, a: n.a, b: n.b })
+        } else {
+            s.nodes.push(Node.Leaf { pane: open(n.cwd) })
+        }
+    }
+    .Some(move s)
+}
+
+/// Reads saved state. Text that isn't ours gives `.None`, and the caller keeps the file aside.
+pub fn decode_state(text: str) -> Option<SavedState> {
+    let s = try { std.json.decode<SavedState>(text)? } catch { std.json.Bad { .. } => return .None }
+    if s.version != 1 { return .None }
+    let kept: Vec<SavedWindow> = []
+    for w in move s.windows { if usable(w) { kept.push(w) } }
+    s.windows = kept
+    let closed: Vec<SavedWindow> = []
+    for w in move s.closed { if usable(w) && closed.len() < MAX_CLOSED { closed.push(w) } }
+    s.closed = closed
+    .Some(move s)
+}
+
+/// A window from a workspace file.
+pub fn decode_window(text: str) -> Option<SavedWindow> {
+    let w = try { std.json.decode<SavedWindow>(text)? } catch { std.json.Bad { .. } => return .None }
+    if usable(w) { .Some(w) } else { .None }
+}
+
+fn usable(w: SavedWindow) -> bool {
+    w.tabs.len() > 0 && w.tabs.len() <= MAX_TABS && w.w >= 100.0 && w.w <= 16000.0 && w.h >= 100.0 && w.h <= 16000.0
+}
+
+/// Puts `w` first in the closed list and drops the oldest past the limit.
+pub fn remember_closed(mut s: SavedState, move w: SavedWindow) {
+    let next: Vec<SavedWindow> = [move w]
+    let before = std.mem.take(mut s.closed)
+    for old in move before { if next.len() < MAX_CLOSED { next.push(old) } }
+    s.closed = next
+}

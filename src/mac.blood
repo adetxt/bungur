@@ -1,0 +1,130 @@
+/// The app-level macOS features the window library leaves out, through `native/mac.m`. Elsewhere they do nothing.
+namespace bungur
+
+/// May be called from any thread.
+pub shareable extern service Waker { fn wake() -> () = "bungur_mac_wake" }
+
+/// The Linux desktop, through `native/linux.c`. May be called from any thread; on macOS it does nothing.
+pub shareable extern service Linux {
+    fn pick(kind: i32, text: [u8], mut out: [u8]) -> i64 = "bungur_linux_pick"
+    fn keys(text: [u8]) -> () = "bungur_linux_keys"
+    fn pressed() -> i32 = "bungur_linux_pressed"
+}
+
+pub extern service Mac {
+    fn next(mut buf: [u8]) -> i64 = "bungur_mac_next"
+    fn start() -> () = "bungur_mac_start"
+    fn menu(json: [u8]) -> () = "bungur_mac_menu"
+    fn snapshot(json: [u8]) -> () = "bungur_mac_snapshot"
+    fn reply(id: u64, json: [u8]) -> () = "bungur_mac_reply"
+    fn secure(on: i32) -> i32 = "bungur_mac_secure"
+    fn apps(path: [u8], mut out: [u8]) -> i64 = "bungur_mac_apps"
+    fn decode(data: [u8], mut rgba: [u8], px: i32) -> i32 = "bungur_mac_decode"
+    fn perform(op: [u8]) -> i32 = "bungur_mac_do"
+    fn state() -> i32 = "bungur_mac_state"
+    fn style(appearance: i32, p3: i32, bare: i32, step_w: f64, step_h: f64) -> () = "bungur_mac_style"
+    fn popup(id: u64, x: f64, y: f64, json: [u8]) -> () = "bungur_mac_popup"
+    fn tag(id: u64) -> () = "bungur_mac_tag"
+    fn frame(id: u64, mut area: [f64], set: i32) -> i32 = "bungur_mac_frame"
+    fn front(id: u64) -> () = "bungur_mac_front"
+    fn hide_pointer() -> () = "bungur_mac_hide_pointer"
+    fn sound(path: [u8], volume: f64) -> () = "bungur_mac_sound"
+    fn blur(on: i32) -> () = "bungur_mac_blur"
+    fn remain(id: u64) -> () = "bungur_mac_remain"
+    fn area(which: i32, mut box: [f64]) -> i32 = "bungur_mac_area"
+    fn note_front() -> () = "bungur_mac_note_front"
+    fn slide(id: u64, edge: i32, seconds: f64, show: i32) -> () = "bungur_mac_slide"
+    fn copy(plain: [u8], html: [u8]) -> i32 = "bungur_mac_copy"
+    fn fonts(mut out: [u8]) -> i64 = "bungur_mac_fonts"
+    fn zone(seconds: i64) -> i64 = "bungur_mac_zone"
+    fn tty(fd: i32, mut out: [u8]) -> i64 = "bungur_mac_tty"
+    fn font_chars(name: [u8], mut out: [i32]) -> i64 = "bungur_mac_font_chars"
+    fn folder(pid: i32, mut out: [u8]) -> i64 = "bungur_mac_folder"
+    fn key(mut out: [i32]) -> i32 = "bungur_mac_key"
+    fn right_option() -> i32 = "bungur_mac_right_option"
+    fn hides_input(fd: i32) -> i32 = "bungur_mac_hides_input"
+}
+
+pub const MAC_ACTIVE: i32 = 1
+
+pub fn mac_is(bit: i32) -> bool needs { Mac } { Mac.state() & bit != 0i32 }
+
+/// Asks macOS for one of the named things in `bungur_mac_do`.
+pub fn mac_do(op: str) -> bool needs { Mac } { Mac.perform(std.bytes.of_str(op)) == 1i32 }
+
+/// The oldest event the hooks have queued, as JSON.
+pub fn mac_next() -> Option<str> needs { Mac } {
+    let size: u64 = 4096
+    loop {
+        let buf = Vec.filled<u8>(size, 0u8)
+        let n = Mac.next(mut buf)
+        if n <= 0 { return .None }
+        if n.to_u64() <= size { return .Some(std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => return .None }) }
+        size = n.to_u64()
+    }
+}
+
+/// An application that can open a folder.
+@derive(Eq, Show, std.Json)
+pub struct AppInfo { pub name: str, pub path: str, pub id: str = "", pub first: bool = false }
+
+/// The applications that can open `folder`: the default one first, then by name.
+pub fn mac_apps(folder: str) -> Vec<AppInfo> needs { Mac } {
+    let buf = Vec.filled<u8>(262_144, 0u8)
+    let n = Mac.apps(std.bytes.of_str(folder), mut buf)
+    if n <= 0 || n.to_u64() > buf.len() { return [] }
+    let text = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => return [] }
+    let out = std.json.decode<Vec<AppInfo>>(text) catch { std.json.Bad { .. } => return [] }
+    sort_apps(mut out)
+    out
+}
+
+pub fn sort_apps(mut apps: Vec<AppInfo>) {
+    apps.sort_by() { a, b =>
+        if a.first != b.first { return if a.first { Ordering.Less } else { Ordering.Greater } }
+        std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+    }
+}
+
+/// A PNG or JPEG scaled to `px` pixels square, as RGBA.
+pub fn mac_picture(data: [u8], px: u64) -> Option<Vec<u8>> needs { Mac } {
+    let out = Vec.filled<u8>(px * px * 4, 0u8)
+    if Mac.decode(data, mut out, px.to_i32()) == 1i32 { .Some(out) } else { .None }
+}
+
+/// The font families whose characters all have one width.
+pub fn mac_fonts() -> Vec<str> needs { Mac } {
+    let buf = Vec.filled<u8>(65_536, 0u8)
+    let n = Mac.fonts(mut buf)
+    if n <= 0 || n.to_u64() > buf.len() { return [] }
+    std.text.from_utf8_lossy(buf[0..n.to_u64()]).split("\n")
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `3:05 PM` for a local time given in seconds since 1970 plus the zone's offset.
+pub fn short_time(local: i64) -> str {
+    let s = (local % 86_400 + 86_400) % 86_400
+    let (h, m) = (s / 3600, s % 3600 / 60)
+    "${if h % 12 == 0 { 12i64 } else { h % 12 }}:${if m < 10 { "0" } else { "" }}$m ${if h < 12 { "AM" } else { "PM" }}"
+}
+
+/// `Nov 11, 2026`.
+pub fn short_date(local: i64) -> str {
+    let days = if local >= 0 { local / 86_400 } else { (local - 86_399) / 86_400 }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { return "" }
+    // Reads the `2026-11-11` form, whose parts have fixed places.
+    let iso = std.time.format_date(std.time.civil_from_days(days))
+    let parts = iso.split("-")
+    if parts.len() != 3 { return iso }
+    let month = std.num.clamp(whole(parts[1]) ?? 1, 1, 12)
+    "${MONTHS[month - 1]} ${whole(parts[2]) ?? 1}, ${parts[0]}"
+}
+
+/// What is left of a wait: `4 min, 9 sec`.
+pub fn time_left(seconds: i64) -> str {
+    let s = std.num.max(seconds, 0i64)
+    if s >= 3600 { return "${s / 3600} hr, ${s % 3600 / 60} min" }
+    if s >= 60 { "${s / 60} min, ${s % 60} sec" } else { "$s sec" }
+}
+

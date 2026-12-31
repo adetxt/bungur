@@ -1,0 +1,30 @@
+namespace bungur
+
+fn press(mut l: Line, s: str) { let _ = l.key(parse_chord(s) ?? Chord { key: .Escape }) }
+
+test "typing and deleting around the caret" {
+    let l = Line.of("héllo wörld")
+    press(mut l, "alt+backspace")
+    assert l.text == "héllo "
+    press(mut l, "cmd+left")
+    press(mut l, "right")
+    press(mut l, "right")
+    press(mut l, "backspace")
+    assert l == Line { text: "hllo ", caret: 1 }
+    l.insert("e\n")
+    assert l.text == "hello "
+    press(mut l, "end")
+    press(mut l, "right")
+    press(mut l, "cmd+backspace")
+    assert l == Line {}
+    press(mut l, "backspace")
+    press(mut l, "left")
+    assert l == Line {}
+}
+
+test "a search matches words as typed or their first letters" {
+    assert matched("New Tab", "tab") == [(4u64, 7u64)].to_vec()
+    assert matched("New Tab", "nt") == [(0u64, 1u64), (4u64, 5u64)].to_vec()
+    assert matched("New Tab", "ntb").is_empty()
+    assert matched("anything", "").is_empty()
+}

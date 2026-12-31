@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Bungur Terminology">
+  <suite name="Bungur Suite" code="Bngr" description="Windows, tabs and terminals.">
+    <class name="application" code="capp" description="Bungur itself.">
+      <cocoa class="NSApplication"/>
+      <property name="name" code="pnam" type="text" access="r" description="The name of the application."/>
+      <property name="frontmost" code="pisf" type="boolean" access="r" description="Whether Bungur is the active application."><cocoa key="isActive"/></property>
+      <property name="version" code="vers" type="text" access="r" description="The version of the application."/>
+      <property name="front window" code="BFwn" type="window" access="r" description="The window in front."><cocoa key="frontWindow"/></property>
+      <element type="window" access="r"><cocoa key="scriptWindows"/></element>
+      <element type="terminal" access="r"><cocoa key="terminals"/></element>
+      <responds-to command="perform action"><cocoa method="bungurPerformAction:"/></responds-to>
+      <responds-to command="new surface configuration"><cocoa method="bungurNewConfiguration:"/></responds-to>
+      <responds-to command="new window"><cocoa method="bungurNewWindow:"/></responds-to>
+      <responds-to command="new tab"><cocoa method="bungurNewTab:"/></responds-to>
+    </class>
+    <class name="window" code="Bwnd" plural="windows" description="A window with one or more tabs.">
+      <cocoa class="BungurScriptWindow"/>
+      <property name="id" code="ID  " type="text" access="r" description="An identifier that stays the same while the window is open."/>
+      <property name="name" code="pnam" type="text" access="r" description="The title of the window."><cocoa key="title"/></property>
+      <property name="selected tab" code="BWst" type="tab" access="r" description="The tab that shows."><cocoa key="selectedTab"/></property>
+      <element type="tab" access="r"><cocoa key="tabs"/></element>
+      <element type="terminal" access="r"><cocoa key="terminals"/></element>
+      <responds-to command="activate window"><cocoa method="handleActivate:"/></responds-to>
+      <responds-to command="close window"><cocoa method="handleClose:"/></responds-to>
+    </class>
+    <class name="tab" code="Btab" plural="tabs" description="A tab of a window.">
+      <cocoa class="BungurScriptTab"/>
+      <property name="id" code="ID  " type="text" access="r" description="An identifier that stays the same while the tab is open."/>
+      <property name="name" code="pnam" type="text" access="r" description="The title of the tab."><cocoa key="title"/></property>
+      <property name="name override" code="Bnmo" type="text" access="rw" description="A title that replaces the tab's own. Empty when there is none."><cocoa key="titleOverride"/></property>
+      <property name="index" code="pidx" type="integer" access="r" description="The place of the tab in its window, from 1."/>
+      <property name="selected" code="BTsl" type="boolean" access="r" description="Whether the tab shows."/>
+      <property name="focused terminal" code="BTft" type="terminal" access="r" description="The terminal of the tab that takes the keys."><cocoa key="focusedTerminal"/></property>
+      <element type="terminal" access="r"><cocoa key="terminals"/></element>
+      <responds-to command="select tab"><cocoa method="handleSelect:"/></responds-to>
+      <responds-to command="close tab"><cocoa method="handleClose:"/></responds-to>
+    </class>
+    <class name="terminal" code="Btrm" plural="terminals" description="One terminal.">
+      <cocoa class="BungurScriptTerminal"/>
+      <property name="id" code="ID  " type="text" access="r" description="An identifier that stays the same while the terminal is open."/>
+      <property name="name" code="pnam" type="text" access="r" description="The title of the terminal."><cocoa key="title"/></property>
+      <property name="name override" code="Bnmo" type="text" access="rw" description="A title that replaces the terminal's own. Empty when there is none."><cocoa key="titleOverride"/></property>
+      <property name="working directory" code="Bcwd" type="text" access="r" description="The folder the terminal is in."><cocoa key="workingDirectory"/></property>
+      <property name="pid" code="Bpid" type="integer" access="r" description="The process in the foreground."/>
+      <property name="tty" code="Btty" type="text" access="r" description="The terminal device, such as /dev/ttys016."/>
+      <responds-to command="split"><cocoa method="handleSplit:"/></responds-to>
+      <responds-to command="focus"><cocoa method="handleFocus:"/></responds-to>
+      <responds-to command="close"><cocoa method="handleClose:"/></responds-to>
+    </class>
+    <record-type name="surface configuration" code="Bcfg" description="Settings for a terminal that is about to open.">
+      <property name="font size" code="BCfs" type="real" description="The size of the text in points."><cocoa key="fontSize"/></property>
+      <property name="initial working directory" code="BCwd" type="text" description="The folder to start in."><cocoa key="workingDirectory"/></property>
+      <property name="command" code="BCcm" type="text" description="A command to run in place of the shell."><cocoa key="command"/></property>
+      <property name="initial input" code="BCin" type="text" description="Text typed once the terminal is open."><cocoa key="initialInput"/></property>
+      <property name="wait after command" code="BCwt" type="boolean" description="Keep the terminal open after the command ends."><cocoa key="waitAfterCommand"/></property>
+      <property name="environment variables" code="BCev" description="Variables to set, each as KEY=VALUE."><type type="text" list="yes"/><cocoa key="environmentVariables"/></property>
+    </record-type>
+    <enumeration name="split direction" code="BSdr" description="The side a new split goes to.">
+      <enumerator name="right" code="BSrt"/>
+      <enumerator name="left" code="BSlf"/>
+      <enumerator name="down" code="BSdn"/>
+      <enumerator name="up" code="BSup"/>
+    </enumeration>
+    <enumeration name="input action" code="BIac" description="Whether a key or button goes down or up.">
+      <enumerator name="press" code="BIpr"/>
+      <enumerator name="release" code="BIrl"/>
+    </enumeration>
+    <enumeration name="mouse button" code="BMbt" description="A button of the mouse.">
+      <enumerator name="left button" code="BMlf"/>
+      <enumerator name="right button" code="BMrt"/>
+      <enumerator name="middle button" code="BMmd"/>
+    </enumeration>
+    <enumeration name="scroll momentum" code="BWmo" description="The phase of a scroll that runs on by itself.">
+      <enumerator name="none" code="BWno"/>
+      <enumerator name="began" code="BWbg"/>
+      <enumerator name="changed" code="BWch"/>
+      <enumerator name="ended" code="BWen"/>
+      <enumerator name="cancelled" code="BWcn"/>
+      <enumerator name="may begin" code="BWmb"/>
+      <enumerator name="stationary" code="BWst"/>
+    </enumeration>
+    <command name="perform action" code="BngrPfAc" description="Do what a key binding can do.">
+      <direct-parameter type="text" description="The action, as it is written in the config file."/>
+      <parameter name="on" code="BonT" type="terminal" description="The terminal to do it in."><cocoa key="on"/></parameter>
+      <result type="boolean" description="Whether it was done."/>
+    </command>
+    <command name="new surface configuration" code="BngrNCfg" description="Make a surface configuration.">
+      <parameter name="from" code="BNfr" type="surface configuration" optional="yes" description="One to copy."><cocoa key="configuration"/></parameter>
+      <result type="surface configuration" description="The configuration."/>
+    </command>
+    <command name="new window" code="BngrNWin" description="Open a window.">
+      <parameter name="with configuration" code="BNwc" type="surface configuration" optional="yes" description="Settings for its terminal."><cocoa key="configuration"/></parameter>
+      <result type="window" description="The new window."/>
+    </command>
+    <command name="new tab" code="BngrNTab" description="Open a tab.">
+      <parameter name="in" code="BNti" type="window" optional="yes" description="The window to open it in."><cocoa key="window"/></parameter>
+      <parameter name="with configuration" code="BNtc" type="surface configuration" optional="yes" description="Settings for its terminal."><cocoa key="configuration"/></parameter>
+      <result type="tab" description="The new tab."/>
+    </command>
+    <command name="split" code="BngrSplt" description="Split a terminal.">
+      <direct-parameter type="specifier" description="The terminal to split."/>
+      <parameter name="direction" code="BSpd" type="split direction" description="The side the new terminal goes to."><cocoa key="direction"/></parameter>
+      <parameter name="with configuration" code="BSpc" type="surface configuration" optional="yes" description="Settings for the new terminal."><cocoa key="configuration"/></parameter>
+      <result type="terminal" description="The new terminal."/>
+    </command>
+    <command name="focus" code="BngrFcus" description="Give a terminal the keys and bring its window to the front.">
+      <direct-parameter type="specifier" description="The terminal."/>
+    </command>
+    <command name="close" code="BngrClos" description="Close a terminal.">
+      <direct-parameter type="specifier" description="The terminal."/>
+    </command>
+    <command name="activate window" code="BngrAcWn" description="Bring a window to the front.">
+      <direct-parameter type="specifier" description="The window."/>
+    </command>
+    <command name="select tab" code="BngrSlTb" description="Show a tab.">
+      <direct-parameter type="specifier" description="The tab."/>
+    </command>
+    <command name="close tab" code="BngrClTb" description="Close a tab.">
+      <direct-parameter type="specifier" description="The tab."/>
+    </command>
+    <command name="close window" code="BngrClWn" description="Close a window.">
+      <direct-parameter type="specifier" description="The window."/>
+    </command>
+    <command name="input text" code="BngrInTx" description="Put text into a terminal the way a paste does.">
+      <cocoa class="BungurInputTextCommand"/>
+      <direct-parameter type="text" description="The text."/>
+      <parameter name="to" code="BITt" type="terminal" description="The terminal it goes to."><cocoa key="terminal"/></parameter>
+    </command>
+    <command name="send key" code="BngrSKey" description="Send one key to a terminal.">
+      <cocoa class="BungurSendKeyCommand"/>
+      <direct-parameter type="text" description="The name of the key, such as enter, a or space."/>
+      <parameter name="action" code="BKac" type="input action" optional="yes" description="Press or release; press when left out."><cocoa key="action"/></parameter>
+      <parameter name="modifiers" code="BKmo" type="text" optional="yes" description="Any of shift, control, option and command, with commas between them."><cocoa key="modifiers"/></parameter>
+      <parameter name="to" code="BKtt" type="terminal" description="The terminal it goes to."><cocoa key="terminal"/></parameter>
+    </command>
+    <command name="send mouse button" code="BngrSMBt" description="Press or release a mouse button in a terminal.">
+      <cocoa class="BungurMouseButtonCommand"/>
+      <direct-parameter type="mouse button" description="The button."/>
+      <parameter name="action" code="BBac" type="input action" optional="yes" description="Press or release; press when left out."><cocoa key="action"/></parameter>
+      <parameter name="modifiers" code="BBmo" type="text" optional="yes" description="Any of shift, control, option and command, with commas between them."><cocoa key="modifiers"/></parameter>
+      <parameter name="to" code="BBtt" type="terminal" description="The terminal it goes to."><cocoa key="terminal"/></parameter>
+    </command>
+    <command name="send mouse position" code="BngrSMPs" description="Move the mouse in a terminal.">
+      <cocoa class="BungurMousePositionCommand"/>
+      <parameter name="x" code="BPxx" type="real" description="How far from the left, in points."><cocoa key="x"/></parameter>
+      <parameter name="y" code="BPyy" type="real" description="How far from the top, in points."><cocoa key="y"/></parameter>
+      <parameter name="modifiers" code="BPmo" type="text" optional="yes" description="Any of shift, control, option and command, with commas between them."><cocoa key="modifiers"/></parameter>
+      <parameter name="to" code="BPtt" type="terminal" description="The terminal it goes to."><cocoa key="terminal"/></parameter>
+    </command>
+    <command name="send mouse scroll" code="BngrSMSc" description="Scroll in a terminal.">
+      <cocoa class="BungurMouseScrollCommand"/>
+      <parameter name="x" code="BWxx" type="real" description="The amount sideways."><cocoa key="x"/></parameter>
+      <parameter name="y" code="BWyy" type="real" description="The amount up."><cocoa key="y"/></parameter>
+      <parameter name="precision" code="BWpr" type="boolean" optional="yes" description="The amounts are points, as from a trackpad, and not lines."><cocoa key="precision"/></parameter>
+      <parameter name="momentum" code="BWmm" type="scroll momentum" optional="yes" description="The phase; none when left out."><cocoa key="momentum"/></parameter>
+      <parameter name="to" code="BWtt" type="terminal" description="The terminal it goes to."><cocoa key="terminal"/></parameter>
+    </command>
+  </suite>
+  <suite name="Standard Suite" code="????" description="Commands every application has.">
+    <command name="count" code="corecnte" description="Count the objects of a kind."><cocoa class="NSCountCommand"/><direct-parameter type="specifier" requires-access="r" description="The objects."/><parameter name="each" code="kocl" type="type" optional="yes" description="The kind to count." hidden="yes"><cocoa key="ObjectClass"/></parameter><result type="integer" description="How many there are."/></command>
+    <command name="exists" code="coredoex" description="Find out whether an object exists."><cocoa class="NSExistsCommand"/><direct-parameter type="any" requires-access="r" description="The object."/><result type="boolean" description="Whether it exists."/></command>
+    <command name="quit" code="aevtquit" description="Quit the application."><cocoa class="NSQuitCommand"/></command>
+  </suite>
+</dictionary>

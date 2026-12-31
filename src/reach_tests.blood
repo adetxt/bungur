@@ -1,0 +1,33 @@
+namespace bungur
+
+test "a request's settings are read" {
+    let bytes = std.bytes.of_str("{\"config\":{\"workingDirectory\":\"/tmp\",\"fontSize\":20,\"waitAfterCommand\":true,\"environment\":[\"A=1\",\"B=x=y\",\"broken\"]}}")
+    let b = read_begin(part(std.json.Cursor.new(bytes), "config"))
+    assert b.cwd == "/tmp"
+    assert b.font == 20.0 && b.wait
+    assert b.env.len() == 2
+    assert b.env[1] == ("B", "x=y")
+}
+
+test "variables may also be pairs" {
+    let bytes = std.bytes.of_str("{\"environment\":[[\"A\",\"1\"],[\"B\",\"x=y\"]]}")
+    let b = read_begin(.Some(std.json.Cursor.new(bytes)))
+    assert b.env.len() == 2 && b.env[1] == ("B", "x=y")
+}
+
+test "modifiers are read in any order and unknown ones refused" {
+    let .Some(m) = read_mods("shift, Control ,option") else { assert false; return }
+    assert m.shift && m.ctrl && m.alt && !m.super_key
+    assert read_mods("") is .Some(_)
+    assert read_mods("shift, hyper") is .None
+}
+
+test "paths that hide characters are caught" {
+    assert has_control("/tmp/a\nrm -rf x")
+    assert has_control("/tmp/a\u{202e}txt.sh")
+    assert !has_control("/tmp/a b é.sh")
+}
+
+test "a path is quoted for the shell" {
+    assert shell_quoted("/tmp/it's") == "'/tmp/it'\\''s'"
+}

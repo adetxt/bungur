@@ -1,0 +1,91 @@
+/// The control socket behind `bungur msg`: one JSON request a line, one JSON answer a line.
+namespace bungur
+
+const MAX_REQUEST: u64 = 1_048_576
+
+/// `BUNGUR_SOCKET`, or a folder only this user can open.
+pub fn socket_path() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("BUNGUR_SOCKET") ?? ""
+    if !own.is_empty() { return own }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    // macOS gives each user a temporary folder of their own; elsewhere it is shared, so the home folder is used.
+    if runtime.is_empty() && termview.HostPlatform.current() == .MacOs { runtime = std.sys.Env.var("TMPDIR") ?? "" }
+    if runtime.is_empty() { runtime = "${std.sys.Env.var("HOME") ?? ""}/.cache" }
+    "$runtime/bungur/ipc.sock"
+}
+
+/// Whether this copy listens: always on Linux, and on macOS, which has AppleScript, only with `BUNGUR_IPC` set.
+pub fn wants_socket() -> bool needs { std.sys.Env } { termview.HostPlatform.current() != .MacOs || std.sys.Env.var("BUNGUR_IPC") is .Some(_) }
+
+/// Reads up to the next line break; `.None` at the end of the connection.
+fn read_line(fd: std.os.Fd, mut held: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
+    loop {
+        for i in 0..held.len() {
+            if held.view_of()[i] != '\n' { continue }
+            let line = std.text.from_utf8_lossy(held.view_of()[0..i])
+            let rest = held.view_of()[i + 1..held.len()].to_vec()
+            held.clear()
+            held.push_bytes(rest)
+            return .Some(line)
+        }
+        if held.len() > MAX_REQUEST { return .None }
+        let n = std.sys.Fs.read_some(fd, mut held) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+    }
+}
+
+/// Opens the listening socket. A file left by a copy that has ended is replaced; a live one is not.
+fn open_socket(path: str) -> Result<std.os.Fd, str> needs { std.sys.Unix, std.sys.Fs } {
+    let folder = std.path.parent(path) catch { NotFound => "." }
+    let above = std.path.parent(folder) catch { NotFound => "." }
+    for dir in [above, folder] { if !exists(dir) { let _ = try std.sys.Fs.create_dir_mode(dir, 448u32) } }
+    match move (try std.sys.Unix.connect(path)) {
+        .Ok(fd) => { let _ = try std.sys.Fs.close(move fd); return .Err("another Bungur is listening") }
+        .Err(_) => {}
+    }
+    if exists(path) { let _ = try std.sys.Fs.remove(path) }
+    match move (try std.sys.Unix.listen_with_mode(path, 8, 384u32)) {
+        .Ok(fd) => .Ok(move fd)
+        .Err(e) => .Err("$e")
+    }
+}
+
+/// Serves one connection at a time. The app answers each request through `replies`.
+pub fn serve_socket(path: str, done: std.sync.Channel<Done>, replies: std.sync.Channel<str>) needs { std.sys.Unix, std.sys.Fs, std.sys.Stdio, Waker } {
+    if path.is_empty() { return }
+    let listener = match move open_socket(path) {
+        .Ok(fd) => move fd
+        .Err(why) => { std.sys.Stdio.eprintln("bungur: the control socket is not available: $why"); return }
+    }
+    loop {
+        let client = match move (try std.sys.Unix.accept(listener)) { .Ok(fd) => move fd, .Err(_) => break }
+        let held = std.bytes.Bytes.new()
+        while read_line(client, mut held) is .Some(line) {
+            if line.trim().is_empty() { continue }
+            if done.send(Done.Asked { line }).is_err() { break }
+            Waker.wake()
+            let answer = replies.recv() catch { std.sync.ChannelClosed => break }
+            if (try std.sys.Fs.write_all(client, std.bytes.of_str("$answer\n"))).is_err() { break }
+        }
+        let _ = try std.sys.Fs.close(move client)
+    }
+    let _ = try std.sys.Fs.close(move listener)
+}
+
+/// `bungur msg REQUEST`: sends one request to the running copy and prints the answer.
+pub fn send_request(words: [str]) -> u8 needs { std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if words.is_empty() { std.sys.Stdio.eprintln("usage: bungur msg '<json request>' | bungur msg <command>"); return 2u8 }
+    let text = words[0].trim()
+    let request = if text.starts_with("{") { text.replace("\n", " ") } else { "{\"cmd\":${std.json.encode(text)}}" }
+    let path = socket_path()
+    let fd = match move (try std.sys.Unix.connect(path)) {
+        .Ok(x) => move x
+        .Err(e) => { std.sys.Stdio.eprintln("bungur: no running Bungur answers at $path: $e"); return 1u8 }
+    }
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str("$request\n"))
+    let held = std.bytes.Bytes.new()
+    let answer = read_line(fd, mut held) ?? ""
+    let _ = try std.sys.Fs.close(move fd)
+    say("$answer\n")
+    if flag_at(std.json.Cursor.new(std.bytes.of_str(answer)), "ok") { 0u8 } else { 1u8 }
+}

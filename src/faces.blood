@@ -1,0 +1,87 @@
+/// Which font draws which character, besides the text font itself.
+namespace bungur
+
+/// The slot of the icon font; the fonts named after the first `font-family` follow it.
+const ICON_FACE: u8 = FACE + 4u8
+
+/// A run of characters, both ends included.
+@derive(Copy, Eq, Show)
+pub struct Chars { pub from: u32, pub to: u32 }
+
+/// The characters of icon fonts, in the order of their numbers.
+const ICONS: [Chars; 2] = [Chars { from: 0xE000u32, to: 0xF8FFu32 }, Chars { from: 0xF0000u32, to: 0xFFFFDu32 }]
+
+/// The file of the icon font, next to the colour themes.
+fn Paths.icon_font(p: Paths) -> str { "${std.path.parent(p.themes) catch { NotFound => "." }}/fonts/icons.ttf" }
+
+/// The characters of `want` that are in none of `have`. Both are in order, and so is the result.
+pub fn chars_without(want: [Chars], have: [Chars]) -> Vec<Chars> {
+    let out: Vec<Chars> = []
+    for w in want {
+        let from = w.from
+        let open = for h in have {
+            if h.to < from || h.from > w.to { continue }
+            if h.from > from { out.push(Chars { from, to: h.from - 1u32 }) }
+            if h.to >= w.to { break false }
+            from = h.to + 1u32
+        } else { true }
+        if open { out.push(Chars { from, to: w.to }) }
+    }
+    out
+}
+
+/// Reads what fontconfig prints for a character set, such as `20-7e a0 100-17f`.
+pub fn read_charset(text: str) -> Vec<Chars> {
+    let out: Vec<Chars> = []
+    for part in text.trim().split(" ") {
+        let ends = part.split("-")
+        let .Some(from) = hex_number(ends[0]) else { continue }
+        let to = if ends.len() > 1 { hex_number(ends[1]) ?? from } else { from }
+        out.push(Chars { from, to })
+    }
+    out
+}
+
+fn hex_number(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 6 { return .None }
+    let n = 0u32
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u32()
+        let d = if b >= 48u32 && b <= 57u32 { b - 48u32 } else if b >= 97u32 && b <= 102u32 { b - 87u32 } else { return .None }
+        n = n * 16u32 + d
+    }
+    .Some(n)
+}
+
+/// The characters that the font `name` has, or none for a font that is not installed.
+fn font_chars(name: str) -> Vec<Chars> needs { Mac, std.sys.Process } {
+    if !on_mac() {
+        // fc-match would answer with some other font for a missing one.
+        let .Some(r) = run_tool("fc-list", ["-f", "%{charset}\n", ":family=$name"], "", 5, 4_194_304) else { return [] }
+        return read_charset(if r.out.lines().is_empty() { "" } else { r.out.lines()[0] })
+    }
+    let ends = Vec.filled<i32>(8_192, 0i32)
+    let n = Mac.font_chars(std.bytes.of_str(name), mut ends)
+    let out: Vec<Chars> = []
+    let i: u64 = 0
+    while i + 1 < n.to_u64() { out.push(Chars { from: ends[i].to_u32(), to: ends[i + 1].to_u32() }); i += 2 }
+    out
+}
+
+/// Who draws what: icons come from the icon font, and characters that the text font lacks from the first
+/// of the other fonts in the config that has them.
+fn faces_of(c: Config) -> Vec<termview.FaceSpan> needs { Mac, std.sys.Process } {
+    let out: Vec<termview.FaceSpan> = []
+    for x in ICONS { out.push(termview.FaceSpan { from: x.from, to: x.to, face: ICON_FACE }) }
+    if c.font_fallbacks.is_empty() { return out }
+    let sets: Vec<Vec<Chars>> = [ICONS.to_vec(), font_chars(c.font_family)]
+    for i in 0..std.num.min(c.font_fallbacks.len(), 32) {
+        let all = font_chars(c.font_fallbacks[i])
+        let left = all.clone()
+        for s in sets { left = chars_without(left, s) }
+        for x in left { out.push(termview.FaceSpan { from: x.from, to: x.to, face: ICON_FACE + 1u8 + i.to_u8() }) }
+        sets.push(move all)
+    }
+    out.sort_by { a, b => if a.from < b.from { Ordering.Less } else if a.from > b.from { Ordering.Greater } else { Ordering.Equal } }
+    out
+}

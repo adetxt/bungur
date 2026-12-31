@@ -1,0 +1,392 @@
+/// One window's state: everything the drawing reads, and nothing that belongs to the system.
+namespace bungur
+
+pub const TITLE_H: f32 = 32.0
+pub const TABBAR_H: f32 = 40.0
+pub const TAB_W: f32 = 168.0
+pub const ITEM_H: f32 = 32.0
+pub const HEADER_H: f32 = 28.0
+pub const FOOTER_H: f32 = 49.0
+pub const CARD_W: f32 = 300.0
+pub const SIDEBAR_MIN: f32 = 160.0
+pub const SIDEBAR_MAX: f32 = 480.0
+pub const MENU_W: f32 = 232.0
+pub const MENU_ITEM_H: f32 = 26.0
+pub const PICKER_W: f32 = 500.0
+pub const PICKER_H: f32 = 220.0
+pub const HANDLE_W: f32 = 80.0
+pub const HANDLE_H: f32 = 12.0
+
+pub struct Pane {
+    pub id: u64
+    pub state: termview.PaneState
+    pub tracker: termview.InputTracker = termview.InputTracker.new()
+    pub title: str = ""
+    pub cwd: str = ""
+    pub bell: bool = false
+    pub font_pt: f32
+    /// The shell reports its folder itself.
+    pub told: bool = false
+    /// The shell has ended; its last words stay readable until a key is pressed.
+    pub ended: bool = false
+    /// Stay open after the program ends, until a key is pressed.
+    pub wait: bool = false
+    /// Keys and pastes do not reach the program.
+    pub readonly: bool = false
+    /// Whether the program may take the mouse.
+    pub mouse_off: bool = false
+    /// A title the user gave this terminal; empty means the program's own.
+    pub label: str = ""
+    /// Where scripts last put the mouse.
+    pub pointer: (f32, f32)
+    /// The link under the pointer.
+    pub link: Option<PaneLink> = .None
+    /// The find bar, when it is open.
+    pub seek: Option<Seek> = .None
+    /// The press or drag that is going on, and the presses before it.
+    pub mouse: Gesture = Gesture {}
+    /// The shell waits for a command.
+    pub at_prompt: bool = false
+    /// When the running command started; 0 when none runs.
+    pub ran_since: u64 = 0
+    /// The size shown while the pane is being resized, and until when.
+    pub size_note: str = ""
+    pub size_until: u64 = 0
+    /// Progress that the program reports.
+    pub progress: Option<(vt.ProgressState, u8)> = .None
+    /// The command it was started with; empty for the shell.
+    pub command: str = ""
+    /// The size it was last fitted to.
+    pub fitted: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+}
+
+/// What a click, menu line or palette line asks for.
+pub enum Msg {
+    Do(Action)
+    TabPress { pub tab: u64, pub drag: ui.DragEvent }
+    GroupPress { pub group: u64, pub first: u64, pub drag: ui.DragEvent }
+    CloseTabId(u64)
+    CloseOthersOf(u64)
+    CloseRightOf(u64)
+    TabMenu(u64)
+    GroupMenu(u64)
+    ColorTab { pub tab: u64, pub color: TabColor }
+    ColorGroup { pub group: u64, pub color: TabColor }
+    Join { pub tab: u64, pub group: u64 }
+    Leave(u64)
+    Group(u64)
+    Ungroup(u64)
+    CloseGroup(u64)
+    AskTabTitle(u64)
+    AskGroupName(u64)
+    SetTheme(str)
+    ThemeList
+    WorktreeOpen(str)
+    Reopen(u64)
+    CloseModal
+    /// A click on what already has the keys.
+    Stay
+    Submit
+    /// Steps the search of a pane, or ends it.
+    SeekStep { pane: u64, older: bool }
+    SeekEnd(u64)
+    /// Answers a clipboard question.
+    ClipAnswer(bool)
+    Confirmed
+    PickAt(u64)
+    Collapse(u64)
+    TabToWindow(u64)
+    OpenUrl(str)
+    PlusMenu
+    OpenHere
+    AppMenu
+    OpenIn { path: str, keep: bool }
+    OtherApp
+    ShowQuota(Provider)
+    AskQuota { provider: Provider, allowed: bool }
+    ShowUpdate
+    InstallUpdate
+    DropUpdate
+    Restart
+    Settings(Knob)
+    TreeForm(TreeStep)
+    TreeList(ListStep)
+    /// Runs a file Finder asked to open.
+    RunFile { path: str, window: bool }
+    /// Closes without asking again.
+    ForceTabs(Vec<u64>)
+    ForcePane(u64)
+    ForceWindow
+    ForceAll
+    ForceQuit
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipKind { Paste, Read, Write }
+
+@derive(Copy, Eq, Show)
+pub enum Ask { TabTitle(u64), PaneTitle(u64) }
+
+pub struct Entry { pub label: str, pub hint: str = "", pub detail: str = "", pub icon: str = "", pub badge: str = "", pub strong: bool = false, pub msg: Msg, pub on: bool = false, pub enabled: bool = true, pub gap: bool = false, pub color: TabColor = .None, pub sub: Vec<Entry> = [] }
+
+/// What is open over the window; it takes the keys while it is.
+pub enum Modal {
+    None
+    Menu { pub x: f32, pub y: f32, pub items: Vec<Entry>, pub at: Option<u64> }
+    Picker { pub title: str, pub line: Line, pub items: Vec<Entry>, pub shown: Vec<u64>, pub at: Option<u64>, pub off: f32 = 0.0 }
+    Prompt { pub title: str, pub detail: str, pub line: Line, pub ask: Ask }
+    Confirm { pub title: str, pub detail: str, pub yes: str, pub no: str, pub msg: Msg }
+    Notice { pub title: str, pub detail: str }
+    /// A group's name is typed in its own header.
+    Rename { pub group: u64, pub line: Line }
+    Quota(Provider)
+    Update
+    About
+    Settings(Page)
+    /// A program wants the clipboard, or a paste looks risky.
+    Clip { pub kind: ClipKind, pub pane: u64, pub text: str, pub reply: str }
+    Tree(Tree)
+    Trees(Trees)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Fade { pub tab: u64, pub chosen: f32, pub hover: f32 = 0.0 }
+
+/// Text beside the pointer that names the control under it.
+@derive(Eq, Show)
+pub struct Tip { pub text: str, pub x: f32, pub y: f32 }
+
+/// The card that describes tab `tab`, with its top left corner.
+@derive(Copy, Eq, Show)
+pub struct Card { pub tab: u64, pub x: f32, pub y: f32 }
+
+/// What is being dragged: a tab, or a run of grouped tabs named by its first tab.
+@derive(Copy, Eq, Show)
+pub enum Drag { Tab(u64), Run(u64) }
+
+/// Where a dragged tab or run would land: before which index and in which group. `into` is a header it
+/// joins, and `after` the side of the hovered line it goes to.
+@derive(Copy, Eq, Show)
+pub struct Drop { pub before: u64, pub group: u64 = 0, pub into: bool = false, pub after: bool = false }
+
+/// A drop and the line it is shown on.
+@derive(Copy, Eq, Show)
+pub struct Landing { pub drop: Drop, pub over: Rect, pub row: Option<Row> = .None }
+
+pub struct Win {
+    pub id: u64
+    pub tabs: Tabs = Tabs {}
+    pub panes: Vec<Pane> = []
+    pub w: f32
+    pub h: f32
+    pub sidebar: bool = true
+    pub sidebar_w: f32 = 220.0
+    pub colors: Colors = Colors.default()
+    pub active: bool = true
+    pub quick: bool = false
+    pub on_top: bool = false
+    /// The keys of an unfinished key sequence, for the badge over the terminal.
+    pub pending: str = ""
+    /// The colour laid over terminals without the keys, and how strongly.
+    pub veil: Option<vt.Rgb> = .None
+    pub veil_share: f32 = 0.0
+    pub note_at: str = "center"
+    /// A terminal whose bell rang has a frame.
+    pub bell_border: bool = false
+    /// How far a moving progress bar has come, from 0 to 1.
+    pub spin: f32 = 0.0
+    pub modal: Modal = .None
+    pub queue: Vec<Msg> = []
+    /// What is dragged once it has moved far enough, and its landing place.
+    pub dragging: Option<Drag> = .None
+    pub drop: Option<Landing> = .None
+    pub shared: Shared = Shared {}
+    pub art: Vec<(str, ui.ImageId)> = []
+    pub tip: Option<Tip> = .None
+    pub card: Option<Card> = .None
+    /// The tab under the pointer, or 0, and how far the tab bar is scrolled.
+    pub hot_tab: u64 = 0
+    pub bar_x: f32 = 0.0
+    /// The pane being dragged by its handle, and the pane and side it would land on.
+    pub carried: Option<u64> = .None
+    pub pane_drop: Option<(u64, Dir)> = .None
+    /// The pane whose top the pointer is on, where its handle shows.
+    pub handle: u64 = 0
+    /// Secure keyboard entry is on, and whether the config wants that shown.
+    pub secure: bool = false
+    /// The window has no title bar: `macos-titlebar-style = hidden`.
+    pub bare: bool = false
+    /// Its tabs sit in the title bar, or macOS draws the title bar itself.
+    pub title_tabs: bool = false
+    pub system_title: bool = false
+    /// How far each tab has faded into its selected and hovered look, from 0 to 1.
+    pub fades: Vec<Fade> = []
+    /// Where the chip of a dragged tab or group is.
+    pub chip: (f32, f32)
+    pub mouse_x: f32 = 0.0
+    pub mouse_y: f32 = 0.0
+    /// The window's place on the screen, once macOS has told it.
+    pub at: Option<(f64, f64)> = .None
+    pub menu_x: f32 = 0.0
+    pub menu_y: f32 = 0.0
+}
+
+pub fn Win.pane_index(w: Win, id: u64) -> Option<u64> {
+    for i in 0..w.panes.len() { if w.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The pane with the keys; 0 when the window has no tabs.
+pub fn Win.focused(w: Win) -> u64 { if w.tabs.items.is_empty() { 0 } else { w.tabs.items[w.tabs.selected].focus } }
+
+pub fn Win.side(w: Win) -> f32 { if w.sidebar && !w.quick { w.sidebar_w } else { 0.0 } }
+
+pub fn Win.has_tabbar(w: Win) -> bool { w.side() == 0.0 && w.tabs.items.len() > 1 }
+
+/// Whether the tab bar shares the title bar's row: `macos-titlebar-style = tabs`.
+pub fn Win.tabs_on_top(w: Win) -> bool { w.title_tabs && w.has_tabbar() && !w.quick }
+
+/// The height of the title bar, 0 when there is none.
+pub fn Win.top(w: Win) -> f32 { if w.quick || w.bare { 0.0 } else { TITLE_H } }
+
+/// The rectangle that the selected tab's panes share.
+pub fn Win.content(w: Win) -> Rect {
+    let x = w.side()
+    let top = w.top() + (if w.has_tabbar() && !w.tabs_on_top() { TABBAR_H } else { 0.0 })
+    Rect { x, y: top, w: std.num.max(w.w - x, 1.0), h: std.num.max(w.h - top, 1.0) }
+}
+
+/// Where pane `id` is drawn, when it is shown.
+pub fn Win.place_of(w: Win, id: u64) -> Option<Rect> {
+    let panes: Vec<Placed> = []
+    let lines: Vec<Divider> = []
+    w.layout(mut panes, mut lines)
+    for p in panes { if p.pane == id { return .Some(p.rect) } }
+    .None
+}
+
+/// The visible panes and dividers of the selected tab.
+pub fn Win.layout(w: Win, mut panes: Vec<Placed>, mut dividers: Vec<Divider>) {
+    if w.tabs.items.is_empty() { return }
+    let i = w.tabs.selected
+    if w.tabs.items[i].zoomed {
+        panes.push(Placed { pane: w.tabs.items[i].focus, rect: w.content() })
+        return
+    }
+    w.tabs.items[i].splits.layout(w.content(), mut panes, mut dividers)
+}
+
+pub fn Win.tab_title(w: Win, i: u64) -> str {
+    if !w.tabs.items[i].title.is_empty() { return w.tabs.items[i].title.clone() }
+    let .Some(p) = w.pane_index(w.tabs.items[i].focus) else { return "Terminal" }
+    if !w.panes[p].label.is_empty() { return w.panes[p].label.clone() }
+    if w.panes[p].title.is_empty() { "Terminal" } else { without_host(w.panes[p].title) }
+}
+
+/// A title without the `user@host:` that shells put before the folder.
+pub fn without_host(title: str) -> str {
+    let at = title.find("@") catch { NotFound => return title.clone() }
+    let colon = title.find_from(":", at) catch { NotFound => return title.clone() }
+    if at == 0 || colon == at + 1 || title[0..colon].contains(" ") || title[0..colon].contains("\t") { return title.clone() }
+    let rest = title[colon + 1..title.len()].clone()
+    if rest.starts_with("/") || rest == "~" || rest.starts_with("~/") { rest } else { title.clone() }
+}
+
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    "/"
+}
+
+/// The window title: the selected tab's.
+pub fn Win.title(w: Win) -> str { if w.tabs.items.is_empty() { "Bungur" } else { w.tab_title(w.tabs.selected) } }
+
+/// The same with the git branch, as the system shows it.
+pub fn Win.full_title(w: Win) -> str {
+    if !w.tabs.items.is_empty() && w.folder_of(w.tabs.selected) is .Some(f) && f.status is .Some(s) { "${w.title()} [${s.name()}]" } else { w.title() }
+}
+
+pub fn Win.tab_bell(w: Win, i: u64) -> bool {
+    for id in w.tabs.items[i].splits.panes() { if w.pane_index(id) is .Some(p) && w.panes[p].bell { return true } }
+    false
+}
+
+/// Where `drag` lands when let go over `row`, `share` of the way along it. The sidebar lands on the side the
+/// drag came from; the tab bar (`across`) goes by which half is hovered. `.None` when it would not move.
+pub fn Tabs.landing(t: Tabs, drag: Drag, row: Option<Row>, share: f32, across: bool) -> Option<Drop> {
+    let .Some(r) = row else { return .Some(Drop { before: t.items.len() }) }
+    match (drag, r) {
+        (.Tab(id), .Item { tab }) => {
+            let from = t.index_of(id)?
+            if from == tab { return .None }
+            let after = if across { share >= 0.5 } else { from < tab }
+            .Some(Drop { before: if after { tab + 1 } else { tab }, group: t.items[tab].group, after })
+        }
+        (.Tab(id), .Header { group, first, count }) => {
+            let from = t.index_of(id)?
+            if share < 0.25 { return .Some(Drop { before: first }) }
+            if share > 0.75 && t.groups[group].collapsed { return .Some(Drop { before: first + count, after: true }) }
+            if t.items[from].group == t.groups[group].id { return .None }
+            .Some(Drop { before: first + count, group: t.groups[group].id, into: true })
+        }
+        (.Run(id), _) => {
+            let start = t.index_of(id)?
+            let end = start + t.run_len(start)
+            let to = match r { .Item { tab } => tab, .Header { first, .. } => first }
+            if to >= start && to < end { return .None }
+            let after = if across { share >= 0.5 } else { start < to }
+            // A group never lands inside another one.
+            let at = to
+            let g = t.items[to].group
+            if g != 0 && after { while at + 1 < t.items.len() && t.items[at + 1].group == g { at += 1 } }
+            if g != 0 && !after { while at > 0 && t.items[at - 1].group == g { at -= 1 } }
+            .Some(Drop { before: if after { at + 1 } else { at }, after })
+        }
+    }
+}
+
+/// The colour names a search may use, and what they stand for.
+const HUES: [(str, u32); 11] = [("black", 0x000000), ("blue", 0x0000FF), ("brown", 0x996633), ("cyan", 0x00FFFF), ("green", 0x00FF00), ("magenta", 0xFF00FF), ("orange", 0xFF8000), ("purple", 0x800080), ("red", 0xFF0000), ("white", 0xFFFFFF), ("yellow", 0xFFFF00)]
+
+/// How close `color` is to a colour that `query` names, from 0 for not at all to 1000.
+pub fn hue_score(color: TabColor, query: str) -> u64 {
+    let .Some(c) = color.rgb(false) else { return 0 }
+    let best: f64 = 0.0
+    for (name, hue) in HUES {
+        if !query.contains(name) { continue }
+        let away: f64 = 0.0
+        let parts: [(u32, f64); 3] = [(65536u32, 2.0), (256u32, 4.0), (1u32, 3.0)]
+        for (shift, weight) in parts {
+            let d = ((c / shift % 256u32).to_f64() - (hue / shift % 256u32).to_f64()) / 255.0
+            away += weight * d * d
+        }
+        best = std.num.max(best, 1.0 - std.f64.sqrt(away) / 1.5)
+    }
+    (best * 1000.0).to_u64()
+}
+
+/// Orders the picker's lines by how well they match what is typed: a colour it names comes first, then the
+/// name, then the line below it. Equals keep their order.
+pub fn rank(items: [Entry], typed: str) -> Vec<u64> {
+    let query = std.text.ascii_lower_str(typed.trim())
+    let scored: Vec<(u64, u64)> = []
+    for i in 0..items.len() {
+        let text: u64 = if query.is_empty() || !matched(items[i].label, query).is_empty() { 2 } else if !matched(items[i].detail, query).is_empty() { 1 } else { 0 }
+        let hue = if query.is_empty() { 0 } else { hue_score(items[i].color, query) }
+        if text > 0 || hue > 0 { scored.push(((1000 - hue) * 3 + 2 - text, i)) }
+    }
+    std.sort.sort_by_key(mut scored, { e => e.0 * 100000 + e.1 })
+    let out: Vec<u64> = []
+    for e in scored { out.push(e.1) }
+    out
+}
+
+pub fn menu_height(items: [Entry]) -> f32 {
+    let h: f32 = 10.0
+    for e in items { h += MENU_ITEM_H + (if e.gap { 9.0 } else { 0.0 }) }
+    h
+}

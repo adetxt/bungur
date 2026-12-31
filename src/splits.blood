@@ -1,0 +1,220 @@
+/// The split layout of one tab: a binary tree of panes, and where each pane lands in a rectangle.
+namespace bungur
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Left, Right, Up, Down }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+@derive(Copy, Eq, Show)
+pub enum Node {
+    Leaf { pub pane: u64 }
+    /// `beside` puts `a` left of `b`; otherwise `a` is above `b`. `ratio` is `a`'s share.
+    Split { pub beside: bool, pub ratio: f32, pub a: u64, pub b: u64 }
+}
+
+/// Nodes in an arena; `nodes[root]` is the whole tab.
+@derive(Eq, Show)
+pub struct Splits { pub nodes: Vec<Node>, pub root: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct Placed { pub pane: u64, pub rect: Rect }
+
+/// A draggable divider: `node` is the split it resizes and `area` that split's whole rectangle.
+@derive(Copy, Eq, Show)
+pub struct Divider { pub node: u64, pub beside: bool, pub rect: Rect, pub area: Rect }
+
+pub const DIVIDER_PT: f32 = 1.0
+/// The least a divider leaves of either side.
+pub const MIN_PANE: f32 = 10.0
+
+pub fn Splits.single(pane: u64) -> Splits { Splits { nodes: [Node.Leaf { pane }], root: 0 } }
+
+fn leaf_index(s: Splits, pane: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    walk(s, s.root, { i, p => if p == pane { found = .Some(i) } })
+    found
+}
+
+/// Calls `f(node, pane)` for each pane under `at`, in reading order.
+fn walk(s: Splits, at: u64, f: |u64, u64| -> ()) {
+    match s.nodes[at] {
+        .Leaf { pane } => f(at, pane)
+        .Split { a, b, .. } => {
+            walk(s, a, f)
+            walk(s, b, f)
+        }
+    }
+}
+
+pub fn Splits.panes(s: Splits) -> Vec<u64> {
+    let out: Vec<u64> = []
+    walk(s, s.root, { _, p => out.push(p) })
+    out
+}
+
+pub fn Splits.contains(s: Splits, pane: u64) -> bool { leaf_index(s, pane) is .Some(_) }
+
+/// Splits `target`, putting `pane` on its `dir` side. False when `target` is not here.
+pub fn Splits.insert(mut s: Splits, target: u64, pane: u64, dir: Dir) -> bool {
+    let .Some(at) = leaf_index(s, target) else { return false }
+    let old = s.nodes.len()
+    s.nodes.push(Node.Leaf { pane: target })
+    s.nodes.push(Node.Leaf { pane })
+    let fresh = old + 1
+    let first = dir == .Left || dir == .Up
+    s.nodes[at] = Node.Split {
+        beside: dir == .Left || dir == .Right
+        ratio: 0.5
+        a: if first { fresh } else { old }
+        b: if first { old } else { fresh }
+    }
+    true
+}
+
+/// Removes `pane`; its sibling takes the space. False when it is the only pane or not here.
+pub fn Splits.remove(mut s: Splits, pane: u64) -> bool {
+    let .Some(at) = leaf_index(s, pane) else { return false }
+    if at == s.root { return false }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i] is .Split { a, b, .. } && (a == at || b == at) && reaches(s, i) {
+            let keep = s.nodes[if a == at { b } else { a }]
+            s.nodes[i] = keep
+            return true
+        }
+    }
+    false
+}
+
+/// Whether arena slot `i` is still part of the tree; removed panes leave unused slots behind.
+fn reaches(s: Splits, i: u64) -> bool {
+    let stack: Vec<u64> = [s.root]
+    while stack.len() > 0 {
+        let at = stack.pop() ?? 0
+        if at == i { return true }
+        if s.nodes[at] is .Split { a, b, .. } {
+            stack.push(a)
+            stack.push(b)
+        }
+    }
+    false
+}
+
+fn cut(area: Rect, beside: bool, ratio: f32) -> (Rect, Rect, Rect) {
+    if beside {
+        let usable = std.num.max(area.w - DIVIDER_PT, 0.0)
+        let first = round_pt(usable * ratio)
+        (
+            Rect { x: area.x, y: area.y, w: first, h: area.h },
+            Rect { x: area.x + first, y: area.y, w: DIVIDER_PT, h: area.h },
+            Rect { x: area.x + first + DIVIDER_PT, y: area.y, w: usable - first, h: area.h },
+        )
+    } else {
+        let usable = std.num.max(area.h - DIVIDER_PT, 0.0)
+        let first = round_pt(usable * ratio)
+        (
+            Rect { x: area.x, y: area.y, w: area.w, h: first },
+            Rect { x: area.x, y: area.y + first, w: area.w, h: DIVIDER_PT },
+            Rect { x: area.x, y: area.y + first + DIVIDER_PT, w: area.w, h: usable - first },
+        )
+    }
+}
+
+fn round_pt(v: f32) -> f32 { (v + 0.5).to_u64().to_f32() }
+
+/// Where every pane and divider goes inside `area`.
+pub fn Splits.layout(s: Splits, area: Rect, mut panes: Vec<Placed>, mut dividers: Vec<Divider>) {
+    place(s, s.root, area, mut panes, mut dividers)
+}
+
+fn place(s: Splits, at: u64, area: Rect, mut panes: Vec<Placed>, mut dividers: Vec<Divider>) {
+    match s.nodes[at] {
+        .Leaf { pane } => panes.push(Placed { pane, rect: area })
+        .Split { beside, ratio, a, b } => {
+            let (first, line, second) = cut(area, beside, ratio)
+            dividers.push(Divider { node: at, beside, rect: line, area })
+            place(s, a, first, mut panes, mut dividers)
+            place(s, b, second, mut panes, mut dividers)
+        }
+    }
+}
+
+/// The pane sharing `from`'s `dir` edge, preferring the one closest to level with its middle.
+pub fn neighbor(panes: [Placed], from: u64, dir: Dir) -> Option<u64> {
+    let me: Option<Rect> = .None
+    for p in panes { if p.pane == from { me = .Some(p.rect) } }
+    let .Some(r) = me else { return .None }
+    let beside = dir == .Left || dir == .Right
+    let mid = if beside { r.y + r.h / 2.0 } else { r.x + r.w / 2.0 }
+    let best: Option<u64> = .None
+    let best_off: f32 = 0.0
+    for p in panes {
+        let q = p.rect
+        let gap = match dir {
+            .Left => r.x - (q.x + q.w)
+            .Right => q.x - (r.x + r.w)
+            .Up => r.y - (q.y + q.h)
+            .Down => q.y - (r.y + r.h)
+        }
+        if gap < -0.5 || gap > DIVIDER_PT + 0.5 { continue }
+        let (lo, hi, from_lo, from_hi) = if beside { (q.y, q.y + q.h, r.y, r.y + r.h) } else { (q.x, q.x + q.w, r.x, r.x + r.w) }
+        if hi <= from_lo || lo >= from_hi { continue }
+        let off = if mid < lo { lo - mid } else if mid >= hi { mid - hi } else { 0.0 }
+        if best is .None || off < best_off {
+            best = .Some(p.pane)
+            best_off = off
+        }
+    }
+    best
+}
+
+/// Moves the divider of `node`, whose rectangle is `span` points long, to `ratio` of it.
+pub fn Splits.set_ratio(mut s: Splits, node: u64, ratio: f32, span: f32) {
+    if node >= s.nodes.len() { return }
+    let least = std.num.min(MIN_PANE / std.num.max(span, 1.0), 0.5)
+    if s.nodes[node] is .Split { beside, a, b, .. } {
+        s.nodes[node] = Node.Split { beside, ratio: std.num.clamp(ratio, least, 1.0 - least), a, b }
+    }
+}
+
+/// Moves the nearest divider around `pane` by `by` points toward `dir`, like Ghostty's `resize_split`.
+pub fn Splits.nudge(mut s: Splits, pane: u64, dir: Dir, by: f32, area: Rect) -> bool {
+    let beside = dir == .Left || dir == .Right
+    let panes: Vec<Placed> = []
+    let dividers: Vec<Divider> = []
+    s.layout(area, mut panes, mut dividers)
+    let best: Option<u64> = .None
+    // Dividers come out parent first, so the last match is the innermost split around the pane.
+    for d in dividers { if d.beside == beside && holds(s, d.node, pane) { best = .Some(d.node) } }
+    let .Some(node) = best else { return false }
+    let span: f32 = 1.0
+    for d in dividers { if d.node == node { span = if beside { d.area.w } else { d.area.h } } }
+    let sign: f32 = if dir == .Right || dir == .Down { 1.0 } else { -1.0 }
+    if s.nodes[node] is .Split { ratio, .. } { s.set_ratio(node, ratio + sign * by / std.num.max(span, 1.0), span) }
+    true
+}
+
+fn holds(s: Splits, at: u64, pane: u64) -> bool {
+    let hit = false
+    walk(s, at, { _, p => if p == pane { hit = true } })
+    hit
+}
+
+/// Gives every pane along the same direction an equal share.
+pub fn Splits.equalize(mut s: Splits) { let _ = even(mut s, s.root, true) }
+
+/// Evens the subtree at `at` and returns how many panes it spans along `beside`.
+fn even(mut s: Splits, at: u64, beside: bool) -> u64 {
+    match s.nodes[at] {
+        .Leaf { .. } => 1
+        .Split { beside: own, a, b, .. } => {
+            let na = even(mut s, a, own)
+            let nb = even(mut s, b, own)
+            s.nodes[at] = Node.Split { beside: own, ratio: na.to_f32() / (na + nb).to_f32(), a, b }
+            if own == beside { na + nb } else { 1 }
+        }
+    }
+}

@@ -1,0 +1,793 @@
+/// The `key = value` config file: the same syntax and key names Angelly used, so an old file still works.
+namespace bungur
+
+/// Colours of the terminal grid.
+@derive(Copy, Eq, Show)
+pub struct Colors {
+    pub ansi: [vt.Rgb; 16]
+    pub bg: vt.Rgb
+    pub fg: vt.Rgb
+    /// Without a colour of its own, the cursor takes the text colour and the character under it the background.
+    pub cursor: Option<vt.Rgb> = .None
+    pub cursor_text: Option<vt.Rgb> = .None
+    /// Without these, selected cells swap their own two colours.
+    pub selection: Option<vt.Rgb> = .None
+    pub selection_text: Option<vt.Rgb> = .None
+    /// `split-divider-color`.
+    pub split: Option<vt.Rgb> = .None
+}
+
+fn hex(v: u32) -> vt.Rgb {
+    vt.Rgb { r: ((v >> 16u32) & 255u32).to_u8(), g: ((v >> 8u32) & 255u32).to_u8(), b: (v & 255u32).to_u8() }
+}
+
+/// Angelly Dark, the default look.
+pub fn Colors.default() -> Colors {
+    Colors {
+        ansi: [
+            hex(0x332832), hex(0xd66b91), hex(0x83b394), hex(0xd2aa72), hex(0x98a9dc), hex(0xc18eb4), hex(0x83b9bc), hex(0xeadde5),
+            hex(0x897785), hex(0xed83a7), hex(0x9bc9a9), hex(0xe4bd88), hex(0xafbef0), hex(0xd4a5c7), hex(0x9bcdd0), hex(0xfff8fc),
+        ]
+        bg: hex(0x211922)
+        fg: hex(0xf0e2eb)
+        cursor: .Some(hex(0xf09abb))
+        cursor_text: .Some(hex(0x211922))
+        selection: .Some(hex(0x593c52))
+        selection_text: .Some(hex(0xfff8fc))
+    }
+}
+
+/// What a theme starts from.
+pub fn Colors.plain() -> Colors {
+    Colors {
+        ansi: [
+            hex(0x1d1f21), hex(0xcc6666), hex(0xb5bd68), hex(0xf0c674), hex(0x81a2be), hex(0xb294bb), hex(0x8abeb7), hex(0xc5c8c6),
+            hex(0x666666), hex(0xd54e53), hex(0xb9ca4a), hex(0xe7c547), hex(0x7aa6da), hex(0xc397d8), hex(0x70c0b1), hex(0xeaeaea),
+        ]
+        bg: hex(0x282c34)
+        fg: hex(0xffffff)
+    }
+}
+
+/// Whether light text belongs on this background.
+pub fn Colors.is_dark(c: Colors) -> bool {
+    0.299 * c.bg.r.to_f32() + 0.587 * c.bg.g.to_f32() + 0.114 * c.bg.b.to_f32() < 127.5
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfirmClose { Never, WhenBusy, Always }
+
+/// Whether something may happen without a question.
+@derive(Copy, Eq, Show)
+pub enum Access { Ask, Allow, Deny }
+
+@derive(Copy, Eq, Show)
+pub enum TitleStyle { Native, Transparent, Tabs, Hidden }
+
+/// `window-theme`: which appearance the window's own parts take.
+@derive(Copy, Eq, Show)
+pub enum WindowLook { Auto, System, Light, Dark }
+
+@derive(Copy, Eq, Show)
+pub enum RightClick { Menu, Paste, Copy, CopyOrPaste, Ignore }
+
+/// Which edge the quick terminal comes from.
+@derive(Copy, Eq, Show)
+pub enum Edge { Top, Bottom, Left, Right, Center }
+
+/// A length in points, or as a share of the screen.
+@derive(Copy, Eq, Show)
+pub struct Length { pub value: f32, pub percent: bool }
+
+/// What a terminal bell sets off.
+@derive(Copy, Eq, Show)
+pub struct BellSigns { pub system: bool = false, pub audio: bool = false, pub attention: bool = true, pub title: bool = true, pub border: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum FinishNotice { Never, Unfocused, Always }
+
+/// A change to a measure: some points more, or a share of it.
+@derive(Copy, Eq, Show)
+pub struct Adjust { pub points: f32 = 0.0, pub share: f32 = 0.0 }
+
+pub fn Adjust.apply(a: Adjust, base: f32) -> f32 { base * (1.0 + a.share) + a.points }
+
+/// The space before and after the text.
+@derive(Copy, Eq, Show)
+pub struct Sides { pub from: f32 = 2.0, pub to: f32 = 2.0 }
+
+/// Changes to where lines are drawn in a cell and how thick they are.
+@derive(Copy, Eq, Show)
+pub struct LineAdjust {
+    /// From the bottom of the cell up to the text's baseline.
+    pub baseline: Adjust = Adjust {}
+    pub underline_at: Adjust = Adjust {}
+    pub underline: Adjust = Adjust {}
+    pub strike_at: Adjust = Adjust {}
+    pub strike: Adjust = Adjust {}
+    pub overline_at: Adjust = Adjust {}
+    pub overline: Adjust = Adjust {}
+    pub cursor: Adjust = Adjust {}
+    pub cursor_height: Adjust = Adjust {}
+}
+
+/// Where selecting text copies it: nowhere, to the app's own store for "Paste Selection", to the clipboard, or both.
+@derive(Copy, Eq, Show)
+pub enum CopyOnSelect { Never, Kept, Clipboard, Both }
+
+/// The colour of bold text.
+@derive(Copy, Eq, Show)
+pub enum BoldInk { Same, Bright, Fixed(vt.Rgb) }
+
+@derive(Copy, Eq, Show)
+pub enum LinkPreviews { Always, Never, Marked }
+
+@derive(Copy, Eq, Show)
+pub enum SizeNote { Never, Always, AfterFirst }
+
+/// What the shell hooks do besides marking prompts.
+@derive(Copy, Eq, Show)
+pub struct ShellFeatures { pub cursor: bool = true, pub sudo: bool = false, pub title: bool = true, pub ssh_env: bool = false, pub ssh_terminfo: bool = false, pub path: bool = true }
+
+/// The screen that the quick terminal opens on: the one with the keys, the pointer or the menu bar.
+@derive(Copy, Eq, Show)
+pub enum QuickScreen { Main, Mouse, MenuBar }
+
+/// Where the quick terminal opens and how it behaves.
+@derive(Copy, Eq, Show)
+pub struct QuickStyle {
+    pub edge: Edge = .Top
+    /// Stay on the space it was opened on, and do not follow the user to others.
+    pub remain: bool = false
+    pub along: Option<Length> = .None
+    pub across: Option<Length> = .None
+    pub autohide: bool = true
+    pub seconds: f32 = 0.2
+    pub screen: QuickScreen = .Main
+}
+
+pub struct Config {
+    pub theme: str = ""
+    pub colors: Colors = Colors.default()
+    /// The palette's colours from 16 up, where they differ from the usual ones.
+    pub palette: Vec<(u8, vt.Rgb)> = []
+    /// Empty for the system's own choice.
+    pub font_family: str = ""
+    pub font_fallbacks: Vec<str> = []
+    pub font_bold: str = ""
+    pub font_italic: str = ""
+    pub font_bold_italic: str = ""
+    pub font_size: f32 = 13.0
+    /// Left and right, then top and bottom.
+    pub pad_x: Sides = Sides {}
+    pub pad_y: Sides = Sides {}
+    /// Shares what is left over beside whole cells between both sides.
+    pub pad_balance: bool = false
+    pub cell_height: Adjust = Adjust {}
+    pub cell_width: Adjust = Adjust {}
+    pub lines: LineAdjust = LineAdjust {}
+    /// OpenType features, such as `-calt, ss01=1`.
+    pub font_features: str = ""
+    pub min_contrast: f32 = 1.0
+    pub cursor_opacity: f32 = 1.0
+    pub bold: BoldInk = .Same
+    pub faint: f32 = 0.5
+    pub veil: Option<vt.Rgb> = .None
+    pub click_moves: bool = true
+    pub links: Vec<str> = []
+    pub link_url: bool = true
+    pub link_osc8: bool = true
+    pub link_previews: LinkPreviews = .Always
+    pub shift_captured: bool = false
+    pub scroll_fine: f32 = 1.0
+    pub scroll_lines: f32 = 3.0
+    pub follow_keys: bool = true
+    pub follow_output: bool = false
+    pub word_ends: str = " \t'\"│`|:;,()[]{}<>$"
+    pub size_note: SizeNote = .AfterFirst
+    pub size_note_at: str = "center"
+    pub size_note_seconds: f32 = 0.75
+    pub abnormal_ms: u64 = 250
+    pub bell_sound: str = ""
+    pub bell_volume: f32 = 0.5
+    pub old_widths: bool = false
+    pub shell_features: ShellFeatures = ShellFeatures {}
+    pub own_fullscreen: bool = true
+    pub opacity: f32 = 1.0
+    pub dim_unfocused: f32 = 0.3
+    pub cursor_blink: bool = true
+    pub cursor_shape: vt.CursorShape = .Block
+    /// Draw the block as an outline.
+    pub cursor_hollow: bool = false
+    pub scrollback: vt.Scrollback = .Bytes(50_000_000)
+    pub scrollbar: bool = true
+    pub option_as_alt: vt.OptionAsAlt = .None
+    pub copy_on_select: CopyOnSelect = .Never
+    pub clear_on_typing: bool = true
+    pub paste_protection: bool = true
+    pub clipboard_read: Access = .Ask
+    pub clipboard_write: Access = .Allow
+    pub trim_copies: bool = true
+    pub clear_on_copy: bool = false
+    pub confirm_close: ConfirmClose = .WhenBusy
+    pub command: str = ""
+    pub working_directory: str = ""
+    pub shell_integration: Shell = .Detect
+    pub new_tab_at_end: bool = false
+    pub inherit_directory: bool = true
+    pub inherit_font: bool = true
+    pub save_windows: bool = true
+    pub desktop_notifications: bool = true
+    pub columns: u64 = 0
+    pub rows: u64 = 0
+    pub env: Vec<(str, str)> = []
+    pub binds: Vec<Bind> = default_binds()
+    pub commands: Vec<Command> = default_commands()
+    /// `off`, `check` or `download`.
+    pub auto_update: str = "check"
+    pub title_style: TitleStyle = .Transparent
+    pub decorated: bool = true
+    pub window_look: WindowLook = .Auto
+    pub display_p3: bool = false
+    pub step_resize: bool = false
+    pub maximize: bool = false
+    pub fullscreen: bool = false
+    pub quit_after_last: bool = false
+    pub initial_window: bool = true
+    pub hide_pointer: bool = false
+    pub blur: bool = false
+    pub split_line: Option<vt.Rgb> = .None
+    pub keep_zoom: bool = false
+    pub focus_follows: bool = false
+    pub right_click: RightClick = .Menu
+    pub auto_secure: bool = true
+    pub show_secure: bool = true
+    pub scripts: bool = true
+    pub shortcuts: Access = .Ask
+    pub drop_in_window: bool = false
+    pub quick: QuickStyle = QuickStyle {}
+    pub bell: BellSigns = BellSigns {}
+    pub finish: FinishNotice = .Never
+    pub finish_after: f32 = 5.0
+    pub fixed_title: str = ""
+    pub initial_command: str = ""
+    pub typed_first: Vec<str> = []
+    pub term: str = ""
+    pub wait_after: bool = false
+    /// Lines that could not be used, worded for the user.
+    pub problems: Vec<str> = []
+}
+
+/// What is in force before any file is read.
+pub fn Config.fresh() -> Config { if on_mac() { Config {} } else { Config { font_size: 12.0, copy_on_select: .Kept, quit_after_last: true } } }
+
+/// The `key`, `value` pairs of `text`; comments and blank lines are skipped and one pair of quotes is dropped.
+pub fn config_pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find("=") catch { NotFound => line.len() }
+        let key = line[0..at].trim()
+        let value = if at < line.len() { line[at + 1..line.len()].trim() } else { "" }
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
+        out.push((key, value))
+    }
+    out
+}
+
+/// The value of one to four hex digits as a share of 255.
+fn hex_part(h: str) -> Option<u8> {
+    if h.is_empty() || h.len() > 4 { return .None }
+    let (v, top): (u32, u32) = (0, 0)
+    for i in 0..h.len() {
+        let b = std.text.ascii_lower(h.byte(i))
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10u32 } else { return .None }
+        v = v * 16u32 + d
+        top = top * 16u32 + 15u32
+    }
+    .Some((v * 255u32 / top).to_u8())
+}
+
+fn share_part(h: str) -> Option<u8> {
+    let v = std.num.parse_f64(h) catch { std.Malformed { .. } => return .None }
+    if v >= 0.0 && v <= 1.0 { .Some((v * 255.0).to_u8()) } else { .None }
+}
+
+fn of_parts(r: Option<u8>, g: Option<u8>, b: Option<u8>) -> Option<vt.Rgb> {
+    let .Some(x) = r else { return .None }
+    let .Some(y) = g else { return .None }
+    let .Some(z) = b else { return .None }
+    .Some(vt.Rgb { r: x, g: y, b: z })
+}
+
+/// Reads `#rgb` and its longer forms, the same without `#`, `rgb:r/g/b`, `rgbi:r/g/b` and X11 colour names.
+pub fn parse_color(s: str) -> Option<vt.Rgb> {
+    let h = s.trim()
+    let marked = h.starts_with("#")
+    if marked { h = h[1..h.len()].clone() }
+    if !marked && named_color(h) is .Some(v) { h = v }
+    let n = h.len() / 3
+    if h.len() == 3 || h.len() == 6 || marked && (h.len() == 9 || h.len() == 12) {
+        if !h.is_char_boundary(n) || !h.is_char_boundary(2 * n) { return .None }
+        return of_parts(hex_part(h[0..n]), hex_part(h[n..2 * n]), hex_part(h[2 * n..h.len()]))
+    }
+    if marked || !h.starts_with("rgb") { return .None }
+    let shares = h.starts_with("rgbi:")
+    if !shares && !h.starts_with("rgb:") { return .None }
+    let parts = h.replace(if shares { "rgbi:" } else { "rgb:" }, "").split("/")
+    if parts.len() != 3 { return .None }
+    if shares { of_parts(share_part(parts[0]), share_part(parts[1]), share_part(parts[2])) } else { of_parts(hex_part(parts[0]), hex_part(parts[1]), hex_part(parts[2])) }
+}
+
+/// The theme a `theme` value names. Of `light:A,dark:B` it is B, as in Angelly; .None for half a pair.
+pub fn theme_name(value: str) -> Option<str> {
+    if !value.contains(":") && !value.contains(",") && !value.contains("=") { return .Some(value.trim()) }
+    let (light, dark): (Option<str>, Option<str>) = (.None, .None)
+    for part in value.split(",") {
+        let colon = part.find(":") catch { NotFound => part.len() }
+        let equal = part.find("=") catch { NotFound => part.len() }
+        let at = std.num.min(colon, equal)
+        if at == part.len() { return .None }
+        let name = unquoted(part[at + 1..part.len()].trim())
+        match part[0..at].trim() { "light" => light = .Some(name), "dark" => dark = .Some(name), _ => return .None }
+    }
+    if light is .Some(_) { dark } else { .None }
+}
+
+fn unquoted(value: str) -> str { if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value[1..value.len() - 1].clone() } else { value.clone() } }
+
+/// The body of theme `name` in the packed theme file, whose sections start with a `[name]` line.
+pub fn find_theme(pack: str, name: str) -> Option<str> {
+    let head = "\n[$name]\n"
+    let at = pack.find(head) catch { NotFound => return .None }
+    let from = at + head.len()
+    let end = pack.find_from("\n[", from - 1) catch { NotFound => pack.len() }
+    .Some(if end > from { pack[from..end].trim() } else { "" })
+}
+
+pub fn theme_names(pack: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in pack.lines() { if line.len() > 2 && line.starts_with("[") && line.ends_with("]") { out.push(line[1..line.len() - 1].clone()) } }
+    out
+}
+
+/// Applies one colour key. `.Ok(false)` when `key` is not one.
+pub fn Colors.set(mut c: Colors, key: str, value: str) -> Result<bool, str> {
+    match key {
+        "background" | "foreground" => {
+            let .Some(rgb) = parse_color(value) else { return .Err("$value is not a colour") }
+            if key == "background" { c.bg = rgb } else { c.fg = rgb }
+        }
+        "cursor-color" | "cursor-text" | "selection-background" | "selection-foreground" => {
+            let rgb = parse_color(value)
+            if rgb is .None && value != "cell-foreground" && value != "cell-background" { return .Err("$value is not a colour") }
+            match key { "cursor-color" => c.cursor = rgb, "cursor-text" => c.cursor_text = rgb, "selection-background" => c.selection = rgb, _ => c.selection_text = rgb }
+        }
+        _ => return .Ok(false)
+    }
+    .Ok(true)
+}
+
+/// A `palette` line: `N=colour`, for one of the 256.
+fn palette_line(value: str) -> Option<(u8, vt.Rgb)> {
+    let at = value.find("=") catch { NotFound => return .None }
+    let .Some(n) = whole(value[0..at].trim()) else { return .None }
+    let .Some(rgb) = parse_color(value[at + 1..value.len()]) else { return .None }
+    if n < 256 { .Some((n.to_u8(), rgb)) } else { .None }
+}
+
+fn yes(value: str) -> bool { !["false", "0", "f", "F", "no", "none", "never"].to_vec().contains(value) }
+
+fn real(value: str, lo: f32, hi: f32) -> Option<f32> {
+    let v = std.num.parse_f64(value) catch { std.Malformed { .. } => return .None }
+    let f = v.to_f32()
+    if std.f32.is_finite(f) { .Some(std.num.clamp(f, lo, hi)) } else { .None }
+}
+
+/// A whole number, also as `0x1F`, `0o17` or `0b11` and with `_` between digits.
+fn whole(value: str) -> Option<u64> {
+    let v = value.trim()
+    let base: u64 = if v.starts_with("0x") || v.starts_with("0X") { 16 } else if v.starts_with("0o") { 8 } else if v.starts_with("0b") { 2 } else { 10 }
+    let digits = (if base == 10 { v } else { v[2..v.len()].clone() }).replace("_", "")
+    if digits.is_empty() || digits.len() > 18 { return .None }
+    let out: u64 = 0
+    for i in 0..digits.len() {
+        let b = std.text.ascii_lower(digits.byte(i))
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { 99 }
+        if d >= base || out > 1_000_000_000_000_000_000 { return .None }
+        out = out * base + d
+    }
+    .Some(out)
+}
+
+/// `8` for both sides, or `8,4` for one each.
+fn two_sides(value: str) -> Option<Sides> {
+    let parts = value.split(",")
+    if parts.len() > 2 { return .None }
+    let .Some(a) = whole(parts[0]) else { return .None }
+    let .Some(b) = whole(parts[parts.len() - 1]) else { return .None }
+    .Some(Sides { from: std.num.min(a, 1000).to_f32(), to: std.num.min(b, 1000).to_f32() })
+}
+
+/// One line of a config file. `value` is .None for a key on its own, and `at` says where it stood.
+pub struct Setting { pub key: str, pub value: Option<str>, pub at: str = "" }
+
+pub fn settings_of(text: str, file: str) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find("=") catch { NotFound => line.len() }
+        let value: Option<str> = if at < line.len() { .Some(unquoted(line[at + 1..line.len()].trim())) } else { .None }
+        out.push(Setting { key: line[0..at].trim(), value, at: if file.is_empty() { "" } else { "$file:$n: " } })
+    }
+    out
+}
+
+/// Rewrites names and values that have changed over the years.
+fn modern(s: Setting) -> Vec<Setting> {
+    let on = s.value is .None || (s.value ?? "") == "true" || (s.value ?? "") == "t" || (s.value ?? "") == "T" || (s.value ?? "") == "1"
+    match s.key {
+        "background-blur-radius" => [s.named("background-blur")]
+        "adw-toolbar-style" => [s.named("gtk-toolbar-style")]
+        "scrollback-limit" => [s.named("scrollback-limit-bytes")]
+        "bold-is-bright" => if on { [s.meaning("bold-color", "bright")] } else { [] }
+        "cursor-invert-fg-bg" => if on { [s.meaning("cursor-color", "cell-foreground"), s.meaning("cursor-text", "cell-background")] } else { [] }
+        "selection-invert-fg-bg" => if on { [s.meaning("selection-foreground", "cell-background"), s.meaning("selection-background", "cell-foreground")] } else { [] }
+        _ => [s.clone()]
+    }
+}
+
+fn Setting.named(s: Setting, key: str) -> Setting { Setting { key: key.clone(), value: s.value.clone(), at: s.at.clone() } }
+
+fn Setting.meaning(s: Setting, key: str, value: str) -> Setting { Setting { key: key.clone(), value: .Some(value.clone()), at: s.at.clone() } }
+
+/// The keys that are only ever on or off.
+fn is_switch(key: str) -> bool {
+    [
+        "font-thicken", "clipboard-paste-protection", "clipboard-trim-trailing-spaces", "mouse-hide-while-typing", "cursor-click-to-move", "focus-follows-mouse"
+        "initial-window", "quit-after-last-window-closed", "link-url", "cursor-style-blink"
+    ].to_vec().contains(key)
+}
+
+/// Applies `lines` in order. An empty value takes back what came before it for the same key.
+pub fn Config.take(mut c: Config, lines: [Setting]) {
+    let use: Vec<Setting> = []
+    for line in lines {
+        for s in modern(line) {
+            if !known_key(s.key) { c.problems.push("${s.at}${s.key}: unknown field"); continue }
+            if s.value is .Some(v) && v.is_empty() {
+                let i: u64 = 0
+                while i < use.len() { if use[i].key == s.key { let _ = use.try_remove(i) } else { i += 1 } }
+                continue
+            }
+            use.push(s.clone())
+        }
+    }
+    for s in use {
+        let value = s.value ?? "true"
+        if is_switch(s.key) && !["1", "t", "T", "true", "0", "f", "F", "false"].to_vec().contains(value) || !c.set(s.key, value) { c.problems.push("${s.at}${s.key}: can't use \"$value\"") }
+    }
+}
+
+/// Applies one pair. False when the value is unusable. Known keys that change nothing here are accepted quietly.
+fn Config.set(mut c: Config, key: str, value: str) -> bool {
+    match c.colors.set(key, value) {
+        .Err(_) => return false
+        .Ok(done) => if done { return true }
+    }
+    match key {
+        "palette" => { let .Some((n, rgb)) = palette_line(value) else { return false }; if n < 16u8 { c.colors.ansi[n.to_u64()] = rgb } else { c.palette.push((n, rgb)) } }
+        // The first name is the font; the others stand in for characters it lacks.
+        "font-family" => if c.font_family.is_empty() { c.font_family = value.clone() } else { c.font_fallbacks.push(value.clone()) }
+        "font-family-bold" => c.font_bold = value.clone()
+        "font-family-italic" => c.font_italic = value.clone()
+        "font-family-bold-italic" => c.font_bold_italic = value.clone()
+        "font-size" => { let .Some(v) = real(value, 6.0, 96.0) else { return false }; c.font_size = v }
+        "window-padding-x" => { let .Some(v) = two_sides(value) else { return false }; c.pad_x = v }
+        "window-padding-y" => { let .Some(v) = two_sides(value) else { return false }; c.pad_y = v }
+        "window-padding-balance" => { if !["true", "false", "equal"].to_vec().contains(value) { return false }; c.pad_balance = value != "false" }
+        "adjust-cell-height" => { let .Some(v) = adjust_of(value) else { return false }; c.cell_height = v }
+        "adjust-cell-width" => { let .Some(v) = adjust_of(value) else { return false }; c.cell_width = v }
+        "adjust-font-baseline" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.baseline = v }
+        "adjust-underline-position" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.underline_at = v }
+        "adjust-underline-thickness" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.underline = v }
+        "adjust-strikethrough-position" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.strike_at = v }
+        "adjust-strikethrough-thickness" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.strike = v }
+        "adjust-overline-position" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.overline_at = v }
+        "adjust-overline-thickness" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.overline = v }
+        "adjust-cursor-thickness" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.cursor = v }
+        "adjust-cursor-height" => { let .Some(v) = adjust_of(value) else { return false }; c.lines.cursor_height = v }
+        "font-feature" => c.font_features = if c.font_features.is_empty() { value.clone() } else { "${c.font_features},$value" }
+        "minimum-contrast" => { let .Some(v) = real(value, 1.0, 21.0) else { return false }; c.min_contrast = v }
+        "cursor-opacity" => { let .Some(v) = real(value, 0.0, 1.0) else { return false }; c.cursor_opacity = v }
+        "bold-color" => c.bold = if value == "bright" { .Bright } else { let .Some(v) = parse_color(value) else { return false }; .Fixed(v) }
+        "faint-opacity" => { let .Some(v) = real(value, 0.0, 1.0) else { return false }; c.faint = v }
+        "unfocused-split-fill" => { let .Some(v) = parse_color(value) else { return false }; c.veil = .Some(v) }
+        "cursor-click-to-move" => c.click_moves = yes(value)
+        "link" => c.links.push(value.clone())
+        "link-url" => c.link_url = yes(value)
+        "link-osc8" => c.link_osc8 = yes(value)
+        "link-previews" => c.link_previews = if value == "false" { .Never } else if value == "osc8" { .Marked } else { .Always }
+        "mouse-shift-capture" => c.shift_captured = value == "true" || value == "always"
+        "mouse-scroll-multiplier" => {
+            for part in value.split(",") {
+                let bits = part.split(":")
+                let .Some(v) = real(bits[bits.len() - 1].trim(), 0.01, 10000.0) else { return false }
+                if bits.len() == 1 || bits[0].trim() == "precision" { c.scroll_fine = v }
+                if bits.len() == 1 || bits[0].trim() == "discrete" { c.scroll_lines = v }
+            }
+        }
+        "scroll-to-bottom" => for part in value.split(",") {
+            match part.trim() {
+                "keystroke" => c.follow_keys = true
+                "no-keystroke" => c.follow_keys = false
+                "output" => c.follow_output = true
+                "no-output" => c.follow_output = false
+                _ => return false
+            }
+        }
+        "selection-word-chars" => c.word_ends = unescape(value)
+        "resize-overlay" => c.size_note = if value == "always" { .Always } else if value == "never" { .Never } else { .AfterFirst }
+        "resize-overlay-position" => c.size_note_at = value.clone()
+        "resize-overlay-duration" => { let .Some(v) = seconds_of(value) else { return false }; c.size_note_seconds = v }
+        "abnormal-command-exit-runtime" => { let .Some(v) = whole(value) else { return false }; c.abnormal_ms = v }
+        "bell-audio-path" => c.bell_sound = value.clone()
+        "bell-audio-volume" => { let .Some(v) = real(value, 0.0, 1.0) else { return false }; c.bell_volume = v }
+        "grapheme-width-method" => c.old_widths = value == "legacy"
+        "shell-integration-features" => c.shell_features = shell_features(value)
+        "macos-non-native-fullscreen" => c.own_fullscreen = value == "false"
+        "quick-terminal-space-behavior" => c.quick.remain = value == "remain"
+        "background-opacity" => { let .Some(v) = real(value, 0.0, 1.0) else { return false }; c.opacity = v }
+        "unfocused-split-opacity" => { let .Some(v) = real(value, 0.15, 1.0) else { return false }; c.dim_unfocused = 1.0 - v }
+        "cursor-style" => {
+            match value {
+                "block" | "block_hollow" => c.cursor_shape = .Block
+                "bar" => c.cursor_shape = .Bar
+                "underline" => c.cursor_shape = .Underline
+                _ => return false
+            }
+            c.cursor_hollow = value == "block_hollow"
+        }
+        "cursor-style-blink" => c.cursor_blink = yes(value)
+        "scrollback-limit-lines" => { let .Some(v) = whole(value) else { return false }; c.scrollback = if v == 0 { .Disabled } else { .Lines(v) } }
+        // `unlimited` means a gigabyte for each terminal.
+        "scrollback-limit-bytes" => if value == "unlimited" { c.scrollback = .Bytes(std.u64.MAX) } else { let .Some(v) = whole(value) else { return false }; c.scrollback = if v == 0 { .Disabled } else { .Bytes(v) } }
+        "macos-option-as-alt" => match value {
+            "left" => c.option_as_alt = .Left
+            "right" => c.option_as_alt = .Right
+            "true" => c.option_as_alt = .Both
+            "false" => c.option_as_alt = .None
+            _ => return false
+        }
+        "copy-on-select" => match value {
+            "none" | "false" => c.copy_on_select = .Never
+            "primary" => c.copy_on_select = .Kept
+            "clipboard" => c.copy_on_select = .Clipboard
+            "both" => c.copy_on_select = .Both
+            "true" => c.copy_on_select = if on_mac() { .Clipboard } else { .Kept }
+            _ => return false
+        }
+        "selection-clear-on-typing" => c.clear_on_typing = yes(value)
+        "scrollbar" => c.scrollbar = value != "never"
+        "clipboard-paste-protection" => c.paste_protection = yes(value)
+        "clipboard-read" => { let .Some(v) = access(value) else { return false }; c.clipboard_read = v }
+        "clipboard-write" => { let .Some(v) = access(value) else { return false }; c.clipboard_write = v }
+        "clipboard-trim-trailing-spaces" => c.trim_copies = yes(value)
+        "selection-clear-on-copy" => c.clear_on_copy = yes(value)
+        "confirm-close-surface" => match value {
+            "true" => c.confirm_close = .WhenBusy
+            "false" => c.confirm_close = .Never
+            "always" => c.confirm_close = .Always
+            _ => return false
+        }
+        "command" => c.command = value.clone()
+        "working-directory" => c.working_directory = value.clone()
+        "shell-integration" => { let .Some(v) = shell_named(value) else { return false }; c.shell_integration = v }
+        "window-new-tab-position" => match value {
+            "end" => c.new_tab_at_end = true
+            "current" => c.new_tab_at_end = false
+            _ => return false
+        }
+        "window-inherit-working-directory" | "tab-inherit-working-directory" => c.inherit_directory = yes(value)
+        "window-save-state" => c.save_windows = yes(value)
+        "desktop-notifications" => c.desktop_notifications = yes(value)
+        "window-width" => { let .Some(v) = whole(value) else { return false }; c.columns = if v == 0 { 0 } else { std.num.max(v, 10) } }
+        "window-height" => { let .Some(v) = whole(value) else { return false }; c.rows = if v == 0 { 0 } else { std.num.max(v, 4) } }
+        "env" => {
+            let at = value.find("=") catch { NotFound => value.len() }
+            let name = value[0..at].trim()
+            let i: u64 = 0
+            while i < c.env.len() && c.env[i].0 != name { i += 1 }
+            // A name on its own takes the variable out again.
+            if at == value.len() { if i < c.env.len() { let _ = c.env.try_remove(i) } } else if i < c.env.len() { c.env[i].1 = value[at + 1..value.len()].clone() } else { c.env.push((name, value[at + 1..value.len()].clone())) }
+        }
+        "config-file" => {}
+        "theme" => return theme_name(value) is .Some(_)
+        "keybind" => return add_bind(mut c.binds, value)
+        _ => return c.set_window(key, value)
+    }
+    true
+}
+
+fn access(value: str) -> Option<Access> {
+    match value {
+        "ask" => .Some(Access.Ask)
+        "allow" | "true" => .Some(Access.Allow)
+        "deny" | "false" => .Some(Access.Deny)
+        _ => .None
+    }
+}
+
+/// The keys about windows and the app itself.
+fn Config.set_window(mut c: Config, key: str, value: str) -> bool {
+    match key {
+        "auto-update" => match value {
+            "off" | "check" | "download" => c.auto_update = value.clone()
+            "false" => c.auto_update = "off"
+            _ => return false
+        }
+        "macos-titlebar-style" => match value {
+            "native" => c.title_style = .Native
+            "transparent" => c.title_style = .Transparent
+            "tabs" => c.title_style = .Tabs
+            "hidden" => c.title_style = .Hidden
+            _ => return false
+        }
+        "window-decoration" => c.decorated = yes(value)
+        "window-theme" => match value {
+            "auto" | "ghostty" => c.window_look = .Auto
+            "system" => c.window_look = .System
+            "light" => c.window_look = .Light
+            "dark" => c.window_look = .Dark
+            _ => return false
+        }
+        "window-colorspace" => c.display_p3 = value == "display-p3"
+        "window-step-resize" => c.step_resize = yes(value)
+        "maximize" => c.maximize = yes(value)
+        "fullscreen" => c.fullscreen = yes(value)
+        "quit-after-last-window-closed" => c.quit_after_last = yes(value)
+        "initial-window" => c.initial_window = yes(value)
+        "window-inherit-font-size" => c.inherit_font = yes(value)
+        "mouse-hide-while-typing" => c.hide_pointer = yes(value)
+        "split-divider-color" => { let .Some(v) = parse_color(value) else { return false }; c.split_line = .Some(v) }
+        "split-preserve-zoom" => c.keep_zoom = value == "navigation" || value == "true"
+        "focus-follows-mouse" => c.focus_follows = yes(value)
+        "right-click-action" => match value {
+            "context-menu" => c.right_click = .Menu
+            "paste" => c.right_click = .Paste
+            "copy" => c.right_click = .Copy
+            "copy-or-paste" => c.right_click = .CopyOrPaste
+            "ignore" => c.right_click = .Ignore
+            _ => return false
+        }
+        "macos-auto-secure-input" => c.auto_secure = yes(value)
+        "macos-secure-input-indication" => c.show_secure = yes(value)
+        "macos-applescript" => c.scripts = yes(value)
+        "macos-shortcuts" => { let .Some(v) = access(value) else { return false }; c.shortcuts = v }
+        "macos-dock-drop-behavior" => c.drop_in_window = value == "new-window" || value == "window"
+        "quick-terminal-position" => match value {
+            "top" => c.quick.edge = .Top
+            "bottom" => c.quick.edge = .Bottom
+            "left" => c.quick.edge = .Left
+            "right" => c.quick.edge = .Right
+            "center" => c.quick.edge = .Center
+            _ => return false
+        }
+        "quick-terminal-size" => {
+            let parts = value.split(",")
+            c.quick.along = length_of(parts[0])
+            c.quick.across = if parts.len() > 1 { length_of(parts[1]) } else { .None }
+        }
+        "quick-terminal-screen" => c.quick.screen = if value == "mouse" { .Mouse } else if value == "macos-menu-bar" { .MenuBar } else { .Main }
+        "quick-terminal-autohide" => c.quick.autohide = yes(value)
+        "quick-terminal-animation-duration" => { let .Some(v) = real(value, 0.0, 5.0) else { return false }; c.quick.seconds = v }
+        "bell-features" => c.bell = bell_signs(value)
+        "notify-on-command-finish" => match value {
+            "never" => c.finish = .Never
+            "unfocused" => c.finish = .Unfocused
+            "always" => c.finish = .Always
+            _ => return false
+        }
+        "notify-on-command-finish-after" => { let .Some(v) = seconds_of(value) else { return false }; c.finish_after = v }
+        "background-blur" => c.blur = yes(value)
+        "command-palette-entry" => if value == "clear" { c.commands.clear() } else { let .Some(x) = parse_command(value) else { return false }; c.commands.push(x) }
+        "title" => c.fixed_title = value.clone()
+        "initial-command" => c.initial_command = value.clone()
+        "input" => if value.is_empty() { c.typed_first.clear() } else { c.typed_first.push(value.clone()) }
+        "term" => c.term = value.clone()
+        "wait-after-command" => c.wait_after = yes(value)
+        _ => {}
+    }
+    true
+}
+
+fn length_of(text: str) -> Option<Length> {
+    let t = text.trim()
+    if t.ends_with("%") { return if real(t[0..t.len() - 1].trim(), 0.0, 100.0) is .Some(v) { .Some(Length { value: v, percent: true }) } else { .None } }
+    if t.ends_with("px") { return if real(t[0..t.len() - 2].trim(), 0.0, 10000.0) is .Some(v) { .Some(Length { value: v, percent: false }) } else { .None } }
+    .None
+}
+
+/// Reads `10%` or `2`.
+fn adjust_of(value: str) -> Option<Adjust> {
+    if value.ends_with("%") { return if real(value[0..value.len() - 1].trim(), -99.0, 1000.0) is .Some(v) { .Some(Adjust { share: v / 100.0 }) } else { .None } }
+    if real(value, -200.0, 200.0) is .Some(v) { .Some(Adjust { points: v }) } else { .None }
+}
+
+/// A list of features; `no-` turns one off, and `true` or `false` sets them all.
+fn shell_features(value: str) -> ShellFeatures {
+    let f = ShellFeatures {}
+    for raw in value.split(",") {
+        let part = raw.trim()
+        if part == "true" || part == "false" {
+            let on = part == "true"
+            f = ShellFeatures { cursor: on, sudo: on, title: on, ssh_env: on, ssh_terminfo: on, path: on }
+            continue
+        }
+        let on = !part.starts_with("no-")
+        match if on { part } else { part[3..part.len()].clone() } {
+            "cursor" => f.cursor = on
+            "sudo" => f.sudo = on
+            "title" => f.title = on
+            "ssh-env" => f.ssh_env = on
+            "ssh-terminfo" => f.ssh_terminfo = on
+            "path" => f.path = on
+            _ => {}
+        }
+    }
+    f
+}
+
+/// A list of signs; `no-` turns one off, and `true` or `false` sets them all.
+fn bell_signs(value: str) -> BellSigns {
+    let b = BellSigns {}
+    for raw in value.split(",") {
+        let part = raw.trim()
+        if part == "true" || part == "false" {
+            let on = part == "true"
+            b = BellSigns { system: on, audio: on, attention: on, title: on, border: on }
+            continue
+        }
+        let on = !part.starts_with("no-")
+        match if on { part } else { part[3..part.len()].clone() } {
+            "system" => b.system = on
+            "audio" => b.audio = on
+            "attention" => b.attention = on
+            "title" => b.title = on
+            "border" => b.border = on
+            _ => {}
+        }
+    }
+    b
+}
+
+/// A duration such as `5s`, `500ms` or `1m30s`, in seconds.
+fn seconds_of(value: str) -> Option<f32> {
+    let total: f32 = 0.0
+    let rest = value.trim()
+    if rest.is_empty() { return .None }
+    while !rest.is_empty() {
+        let n: u64 = 0
+        while n < rest.len() && (rest.byte(n) >= '0' && rest.byte(n) <= '9' || rest.byte(n) == '.') { n += 1 }
+        let .Some(v) = real(rest[0..n], 0.0, 1_000_000.0) else { return .None }
+        let u = n
+        while u < rest.len() && rest.byte(u) >= 'a' && rest.byte(u) <= 'z' { u += 1 }
+        let unit: f32 = match rest[n..u].clone() {
+            "d" => 86400.0
+            "h" => 3600.0
+            "m" => 60.0
+            "s" => 1.0
+            "ms" => 0.001
+            "us" => 0.000001
+            "ns" => 0.000000001
+            _ => return .None
+        }
+        total += v * unit
+        rest = rest[u..rest.len()].trim()
+    }
+    .Some(total)
+}

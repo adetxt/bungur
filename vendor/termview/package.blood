@@ -1,0 +1,35 @@
+/// Terminal pane widget library on `pkg/ui`: ANSI/256 palette, pixel-snapped vector
+/// cell art (box drawing, block elements, Braille, Powerline, underlines), smart link detection
+/// across soft wraps, pure pane state machine, retained row renderer, and PTY/WebSocket transport
+/// helpers (`namespace termview`). See `apps/bterm/` for the standalone terminal app.
+Package {
+    name: "termview"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "vt", source: .Path { path: "../vt" } }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    // POSIX file/temp-file/shared-memory helper for local Kitty `t=f`/`t=t`/`t=s` transfers; other FFI layers come from `pkg/ui` and `pkg/pty`.
+    ffi: Ffi {
+        // The libc symbols below are bound only by the test-local `KttShmSys` in
+        // `kitty_transfer_tests.blood` to create POSIX shared-memory fixtures without Python.
+        symbols: ["blood_ui_terminal_kt_*", "shm_open", "shm_unlink", "mmap", "memcpy", "munmap"]
+        macos: Link {
+            c_sources: ["kitty_transfer.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["kitty_transfer.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["rt", "pthread"]
+        }
+    }
+}

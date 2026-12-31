@@ -1,0 +1,109 @@
+namespace bungur
+
+fn checkout(text: str) -> GitStatus {
+    match parse_status(text, "/repo", false, true) { .Ok(s) => s, .Err(_) => GitStatus { root: "failed" } }
+}
+
+test "branch, changes and tracking counts are read" {
+    let s = checkout("# branch.oid abcdef123456\0# branch.head feature/test\0# branch.upstream origin/main\0# branch.ab +3 -2\0? file\nwith newline\0")
+    assert s.branch == "feature/test" && s.dirty && !s.conflicts
+    assert s.ahead == 3 && s.behind == 2
+    assert s.detail().contains("3 commits ahead of upstream\n2 commits behind upstream\nPR …")
+}
+
+test "a rename's old path is not mistaken for a header or a conflict" {
+    let s = checkout("# branch.oid abc\0# branch.head main\x002 R. N... 1 1 1 a b R100 new\0u old name\0")
+    assert s.dirty && !s.conflicts
+    assert checkout("# branch.oid abc\0# branch.head main\0u UU N... 1 2 3 4 a b c file\0").mark() == Mark.Conflict
+}
+
+test "detached heads and unreadable output" {
+    let s = checkout("# branch.oid abcdef123456\0# branch.head (detached)\0")
+    assert s.name() == "Detached abcdef1"
+    assert s.pull == Pull.NotApplicable
+    assert parse_status("", "/r", false, true).is_err()
+    assert parse_status("# branch.oid a\0# branch.head m\0# branch.ab 3 2\0", "/r", false, true).is_err()
+}
+
+test "line counts" {
+    assert parse_numstat("3\t1\ta.txt\0-\t-\tpicture.png\x002\t0\t\0old\0new\0") == .Some((5, 1))
+    assert parse_numstat("x\t1\ta\0") is .None
+    assert count_lines(std.bytes.of_str("a\nb")) == .Some(2)
+    assert count_lines(std.bytes.of_str("")) == .Some(0)
+    assert count_lines(std.bytes.of_str("a\0b")) is .None
+}
+
+test "a failed lookup keeps the last pull request and says so" {
+    let s = checkout("# branch.oid abc\0# branch.head f\0")
+    s.set_pull(.Found { number: 7, state: .Open, url: "https://github.com/o/r/pull/7" })
+    assert s.mark() == Mark.Open && s.pull.label() == .Some("#7 Open")
+    s.set_pull(.Unavailable)
+    assert s.stale && s.pull.label() == .Some("#7 Open")
+    let next = checkout("# branch.oid def\0# branch.head f\0")
+    next.keep_pull(s)
+    assert next.stale && next.pull.label() == .Some("#7 Open")
+    let other = checkout("# branch.oid def\0# branch.head g\0")
+    other.keep_pull(s)
+    assert other.pull == Pull.Loading
+}
+
+test "GitHub remotes" {
+    for ok in ["git@github.com:owner/repo.git", "https://github.com/owner/repo", "ssh://git@github.com/owner/repo.git", "https://GitHub.com/owner/repo.git"] { assert repository_name(ok) == .Some("owner/repo") }
+    for bad in ["https://gitlab.com/owner/repo", "https://github.com/owner", "https://github.com/a/b/c", "http://github.com/a/b", "https://github.com:444/a/b", "/local/path", "https://github.com/a/b?x=1"] { assert repository_name(bad) is .None }
+}
+
+fn view(state: str, draft: bool, mergeable: str) -> Pull {
+    parse_gh(Ran { code: 0i32, out: "{\"number\":42,\"state\":\"$state\",\"isDraft\":$draft,\"mergeable\":\"$mergeable\",\"url\":\"https://github.com/owner/repo/pull/42\",\"headRefName\":\"feature\"}" }, "feature")
+}
+
+test "gh answers" {
+    assert view("OPEN", false, "MERGEABLE").label() == .Some("#42 Open")
+    assert view("OPEN", true, "UNKNOWN").label() == .Some("#42 Draft")
+    assert view("OPEN", true, "CONFLICTING").label() == .Some("#42 Conflict")
+    assert view("MERGED", false, "CONFLICTING").label() == .Some("#42 Merged")
+    assert view("ODD", false, "") == Pull.Unavailable
+    let said = "no pull requests found for branch \"owner:feature\"\n"
+    assert parse_gh(Ran { code: 1i32, err: said.clone() }, "feature") == Pull.Missing
+    assert parse_gh(Ran { code: 1i32, err: said }, "other") == Pull.Unavailable
+    assert parse_gh(Ran { code: 1i32, err: "authentication required" }, "feature") == Pull.Unavailable
+    assert parse_gh(Ran { code: 0i32, out: "not JSON" }, "feature") == Pull.Unavailable
+}
+
+test "API answers must be the pull request asked for" {
+    let text = "{\"number\":5,\"state\":\"closed\",\"draft\":false,\"merged_at\":\"2026-01-01T00:00:00Z\",\"html_url\":\"https://github.com/Base/Repo/pull/5\",\"head\":{\"ref\":\"f\",\"repo\":{\"full_name\":\"Me/Repo\"}}}"
+    let b = std.bytes.of_str(text)
+    assert parse_api(std.json.Cursor.new(b), "f", "me/repo", "base/repo").label() == .Some("#5 Merged")
+    assert parse_api(std.json.Cursor.new(b), "g", "me/repo", "base/repo") == Pull.Unavailable
+    assert parse_api(std.json.Cursor.new(b), "f", "you/repo", "base/repo") == Pull.Unavailable
+    assert parse_api(std.json.Cursor.new(b), "f", "me/repo", "other/repo") == Pull.Unavailable
+}
+
+test "answers from curl" {
+    let raw = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/2 302\r\nLocation: https://x\r\n\r\nHTTP/2 200\r\nX-Thing:  a b \r\n\r\nbody\r\n\r\nmore"
+    let .Some(r) = parse_reply(std.bytes.of_str(raw), true) else { assert false; return }
+    assert r.status == 200u32 && r.header("x-thing") == .Some("a b") && r.header("x-th") is .None
+    assert r.body == std.bytes.of_str("body\r\n\r\nmore")
+    assert parse_reply(std.bytes.of_str("curl: no"), false) is .None
+}
+
+test "a token cannot smuggle settings into curl" {
+    assert curl_settings(Request { url: "https://a.b/c", headers: ["Authorization: Bearer x\"\nurl = \"https://evil"] }) is .None
+    assert curl_settings(Request { url: "file:///etc/passwd" }) is .None
+    let .Some(s) = curl_settings(Request { url: "https://a.b/\"c", headers: ["A: \\"] }) else { assert false; return }
+    assert s.contains("url = \"https://a.b/\\\"c\"") && s.contains("header = \"A: \\\\\"")
+}
+
+test "a real checkout" {
+    provide { std.sys.Host } {
+        try {
+            let t = std.r#test.TempDir.with_prefix("bungur")?
+            let root = t.path()
+            assert read_status(root) == .Ok(.None)
+            for step in ["init -q -b main", "-c user.name=t -c user.email=t@t commit -q --allow-empty -m x", "remote add origin git@github.com:owner/repo.git"] { assert git_text(root, step.split(" ")) is .Some(_) }
+            std.sys.write_text("$root/new", "a\nb\n")?
+            let .Ok(.Some(s)) = read_status(root) else { assert false; return }
+            assert s.branch == "main" && s.dirty && !s.linked && s.owner == "owner" && s.lines == .Some((2, 0)) && s.pull == Pull.Loading
+            t.close()?
+        } catch { std.sys.IoError { .. } => { assert false } }
+    }
+}

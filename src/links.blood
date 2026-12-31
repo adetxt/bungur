@@ -1,0 +1,305 @@
+/// Links in the text of a terminal: finding them, and deciding what may be opened. What a program prints is
+/// not trusted.
+namespace bungur
+
+const SCHEMES: str = "https:// http:// ftp:// ssh:// git:// file:// gemini:// gopher:// news:// ipfs:// ipns:// magnet: mailto:"
+const URL_MARKS: str = "-._~:/?#@!$&'()*+,;=%"
+const PATH_MARKS: str = "-._~/@+,=%:"
+
+/// Files that run something when they are opened, by the end of their name.
+const RUNS: str = " action app applescript class command desktop inetloc jar mobileconfig mpkg pkg scpt terminal tool url webloc workflow sh bash zsh csh ksh tcsh fish py pyw pl pm rb php js mjs cjs awk tcl exe dll dylib bundle kext xpc bat cmd com ps1 msi scr vbs lnk reg "
+
+/// What a link leads to.
+@derive(Eq, Show)
+pub enum LinkTo { Url(str), Path(str), Run(str) }
+
+/// A link under the pointer. `marked` is one that the program declared, whose text may say something else.
+@derive(Eq, Show)
+pub struct PaneLink { pub spans: Vec<termview.HoverSpan>, pub text: str, pub to: LinkTo, pub marked: bool = false, pub shown: str = "" }
+
+pub fn PaneLink.covers(l: PaneLink, col: u64, row: u64) -> bool {
+    for s in l.spans { if s.row == row && col >= s.start_col && col < s.end_col { return true } }
+    false
+}
+
+/// A link found in a line: its characters from `from` up to `to`.
+@derive(Copy, Eq, Show)
+pub struct Found { pub from: u64, pub to: u64, pub path: bool }
+
+fn is_word(c: u32) -> bool {
+    if c < 128u32 { return (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) }
+    if std.text.Char.check(c) is .Some(ch) { std.text.is_alphanumeric(ch) } else { false }
+}
+
+fn among(c: u32, marks: str) -> bool {
+    if c >= 128u32 { return false }
+    for i in 0..marks.len() { if marks.byte(i).to_u32() == c { return true } }
+    false
+}
+
+fn begins(line: [u32], at: u64, what: str) -> bool {
+    if at + what.len() > line.len { return false }
+    for i in 0..what.len() {
+        let c = line[at + i]
+        if c >= 65u32 && c <= 90u32 { c += 32u32 }
+        if c != what.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+/// Leaves out punctuation at the end, and a closing bracket that was not opened.
+fn trimmed_end(line: [u32], from: u64, end: u64) -> u64 {
+    let to = end
+    while to > from {
+        let c = line[to - 1]
+        if c == 41u32 {
+            let open: i64 = 0
+            for i in from..to { if line[i] == 40u32 { open += 1 } else if line[i] == 41u32 { open -= 1 } }
+            if open >= 0 { return to }
+        } else if !among(c, ".,;:!?'*") { return to }
+        to -= 1
+    }
+    to
+}
+
+/// The addresses and file paths in a line of characters.
+pub fn links_in(line: [u32]) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let schemes = SCHEMES.split(" ")
+    let i: u64 = 0
+    while i < line.len {
+        if i > 0 && (is_word(line[i - 1]) || among(line[i - 1], "/.-_~:")) { i += 1; continue }
+        let head: u64 = 0
+        let path = false
+        for s in schemes { if head == 0 && begins(line, i, s) { head = s.len() } }
+        let end = i + head
+        if head > 0 {
+            while end < line.len && (is_word(line[end]) || among(line[end], URL_MARKS)) { end += 1 }
+            end = trimmed_end(line, i, end)
+        }
+        if head == 0 || end <= i + head {
+            path = true
+            head = if begins(line, i, "/") { 1 } else if begins(line, i, "~/") || begins(line, i, "./") { 2 } else if begins(line, i, "../") { 3 } else { 0 }
+            end = i + head
+            if head > 0 {
+                while end < line.len && (is_word(line[end]) || among(line[end], PATH_MARKS)) { end += 1 }
+                end = trimmed_end(line, i, end)
+            }
+        }
+        if head > 0 && end > i + head { out.push(Found { from: i, to: end, path }); i = end } else { i += 1 }
+    }
+    out
+}
+
+/// The cells from `from` up to `to` of rows `cols` wide, the first of them `row`.
+pub fn spans_of(from: u64, to: u64, cols: u64, row: u64) -> Vec<termview.HoverSpan> {
+    let out: Vec<termview.HoverSpan> = []
+    let at = from
+    while at < to {
+        let line = at / cols
+        let end = std.num.min(to, (line + 1) * cols)
+        out.push(termview.HoverSpan { row: row + line, start_col: at % cols, end_col: end - line * cols })
+        at = end
+    }
+    out
+}
+
+/// A path without the `:line` or `:line:column` at its end.
+pub fn plain_path(path: str) -> str {
+    let end = path.len()
+    for _ in 0..2 {
+        let i = end
+        while i > 0 && path.byte(i - 1) >= '0' && path.byte(i - 1) <= '9' { i -= 1 }
+        if i == end || i == 0 || path.byte(i - 1) != ':' { break }
+        end = i - 1
+    }
+    path[0..end].clone()
+}
+
+fn text_of(line: [u32], from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { if std.text.Char.check(line[i]) is .Some(c) { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// The link at cell `col` of viewport row `row`.
+pub fn Pane.find_link(p: Pane, c: Config, rules: [LinkMatcher], col: u64, row: u64) -> Option<PaneLink> {
+    let (rows, cols) = (p.state.term.rows(), p.state.term.cols())
+    if row >= rows || col >= cols { return .None }
+    // A line that goes on in the next row is one text.
+    let top = p.state.term.place_of(0)
+    let first = row
+    while first > 0 && p.state.term.line_goes_on(top + first - 1) { first -= 1 }
+    let last = row
+    while last + 1 < rows && p.state.term.line_goes_on(top + last) { last += 1 }
+    let at = (row - first) * cols + col
+    if c.link_osc8 && p.state.term.link_at(top + row, col) is .Some(own) {
+        let from = at
+        while from > 0 && p.state.term.link_at(top + first + (from - 1) / cols, (from - 1) % cols) is .Some(h) && h.uri == own.uri { from -= 1 }
+        let to = at + 1
+        while to < (last - first + 1) * cols && p.state.term.link_at(top + first + to / cols, to % cols) is .Some(h) && h.uri == own.uri { to += 1 }
+        return .Some(PaneLink { spans: spans_of(from, to, cols, first), text: own.uri.clone(), to: .Url(own.uri.clone()), marked: true })
+    }
+    let line: Vec<u32> = []
+    for r in first..=last { for q in 0..cols {
+        let ch = p.state.term.char_at(top + r, q)
+        line.push(if ch == 0u32 || p.state.term.is_tail(top + r, q) { 32u32 } else { ch })
+    } }
+    if !rules.is_empty() {
+        let cells: Vec<str> = []
+        for i in 0..line.len() { cells.push(text_of(line, i, i + 1)) }
+        for rule in rules {
+            let .Some((from, to, text)) = rule.at(cells, at) else { continue }
+            return .Some(PaneLink { spans: spans_of(from, to, cols, first), text: text.clone(), to: if rule.run.is_empty() { .Url(text) } else { .Run(rule.run.clone()) } })
+        }
+    }
+    if !c.link_url { return .None }
+    for f in links_in(line) {
+        if at < f.from || at >= f.to { continue }
+        let text = text_of(line, f.from, f.to)
+        return .Some(PaneLink { spans: spans_of(f.from, f.to, cols, first), text: text.clone(), to: if f.path { .Path(text) } else { .Url(text) } })
+    }
+    .None
+}
+
+// Opening
+
+/// Whether `c` is a control character, or one that hides or turns round text.
+pub fn is_sly(c: u32) -> bool {
+    c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32) || c == 0x61Cu32 || (c >= 0x200Bu32 && c <= 0x200Fu32) || (c >= 0x2028u32 && c <= 0x202Eu32) || c == 0x2060u32 || (c >= 0x2066u32 && c <= 0x2069u32) || c == 0xFEFFu32
+}
+
+/// `s` with small letters for A to Z.
+fn small(s: str) -> str { "${std.text.ascii_lower_str(s)}" }
+
+fn scheme_of(url: str) -> str {
+    let n = url.find(":") catch { NotFound => return "" }
+    for i in 0..n {
+        let c = url.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) { return "" }
+    }
+    small(url[0..n])
+}
+
+/// The host in what follows a scheme's colon, or nothing when there is none.
+fn host_in(rest: str) -> str {
+    if !rest.starts_with("//") { return "" }
+    let to: u64 = 2
+    while to < rest.len() && !among(rest.byte(to).to_u32(), "/?#\\") { to += 1 }
+    let from: u64 = 2
+    for i in 2..to { if rest.byte(i) == '@' { from = i + 1 } }
+    let host = rest[from..to].clone()
+    if host.starts_with("[") { return host }
+    let end = host.find(":") catch { NotFound => host.len() }
+    let port = host[std.num.min(end + 1, host.len())..host.len()].clone()
+    for i in 0..port.len() { if port.byte(i) < '0' || port.byte(i) > '9' { return "" } }
+    host = host[0..end].clone()
+    for i in 0..host.len() { if among(host.byte(i).to_u32(), " <>^|\"`{}") { return "" } }
+    host
+}
+
+/// The path that a `file:` address names on this machine.
+pub fn local_path(url: str) -> Option<str> {
+    let rest = url[5..url.len()].clone()
+    if rest.contains("?") || rest.contains("#") { return .None }
+    if rest.starts_with("//") {
+        let slash = rest.find_from("/", 2) catch { NotFound => return .None }
+        let host = small(rest[2..slash])
+        if !host.is_empty() && host != "localhost" { return .None }
+        rest = rest[slash..rest.len()].clone()
+    }
+    if !rest.starts_with("/") { return .None }
+    let out = ""
+    std.url.decode_component(rest, mut out) catch { std.Malformed { .. } => return .None }
+    if out.contains("\0") { .None } else { .Some(out) }
+}
+
+/// What to do with a target that a program printed.
+@derive(Eq, Show)
+pub enum Verdict { Open, OpenFile(str), Ask, Refuse(str) }
+
+const NO_URL: str = "The target is not an absolute URL with a scheme."
+const SLY: str = "The target contains invisible or line-breaking characters."
+const NO_HOST: str = "The web target does not contain a valid host."
+const NO_FILE: str = "The local target does not exist or is not a regular file or directory."
+const WOULD_RUN: str = "Opening this local target could execute code."
+
+pub fn weigh(url: str) -> Verdict needs { std.sys.Fs } {
+    if url.is_empty() { return .Refuse(NO_URL) }
+    for c in url.chars() { let u: u32 = c; if is_sly(u) { return .Refuse(SLY) } }
+    let scheme = scheme_of(url)
+    if scheme.is_empty() { return .Refuse(NO_URL) }
+    let rest = url[scheme.len() + 1..url.len()].clone()
+    match scheme {
+        "http" | "https" => if host_in(rest).is_empty() { .Refuse(NO_HOST) } else { .Open }
+        "mailto" => if rest.is_empty() || rest.starts_with("?") { .Refuse(NO_URL) } else { .Open }
+        "file" => {
+            let .Some(path) = local_path(url) else { return .Refuse(NO_URL) }
+            // Judged by what it really is, so that a link with a harmless name hides nothing.
+            let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .Refuse(NO_FILE) }
+            let s = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return .Refuse(NO_FILE) }
+            if s.kind != .File && s.kind != .Dir { return .Refuse(NO_FILE) }
+            if RUNS.contains(" ${name_end(real)} ") || (s.kind == .File && (s.mode & 0o111u16) != 0u16) { return .Refuse(WOULD_RUN) }
+            .OpenFile(real)
+        }
+        _ => .Ask
+    }
+}
+
+/// The part of a file's name after its last dot, in small letters.
+fn name_end(path: str) -> str {
+    let name = base_name(path)
+    let i = name.len()
+    while i > 0 { if name.byte(i - 1) == '.' { return if i == 1 { "-" } else { small(name[i..name.len()]) } }; i -= 1 }
+    "-"
+}
+
+/// A target as one line that shows what would be opened: characters that hide are spelled out.
+pub fn shown_target(target: str) -> str needs { std.sys.Fs } {
+    let text = target.clone()
+    if scheme_of(target) == "file" && local_path(target) is .Some(path) { text = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => std.path.normalize(path) } }
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if is_sly(u) { out.push("\\u{${hex_of(u)}}") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+fn hex_of(n: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let left = n
+    while true {
+        let d = (left % 16u32).to_u64()
+        out = "${digits[d..d + 1]}$out"
+        left = left / 16u32
+        if left == 0u32 { return out }
+    }
+    out
+}
+
+/// Opens what a link in pane `p` leads to, as far as that is safe.
+fn App.follow(mut a: App, li: u64, p: u64, link: PaneLink) needs { Desk } {
+    match link.to {
+        .Run(text) => a.run_later.push(text.clone())
+        .Url(url) => a.open_unknown(li, url)
+        .Path(text) => {
+            let path = full_path(plain_path(text), a.lives[li].win.panes[p].cwd, a.paths.home)
+            let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return }
+            // The address of a folder ends in a slash; that of a file must not.
+            let url = file_url(real)
+            a.open_unknown(li, url[0..url.len() - 1])
+        }
+    }
+}
+
+fn App.open_unknown(mut a: App, li: u64, target: str) needs { Desk } {
+    match weigh(target) {
+        .Open => if !open_url(target) { a.tell(li, "The link did not open", shown_target(target)) }
+        .OpenFile(path) => if !open_path(path, false) { a.tell(li, "The file did not open", path) }
+        .Ask => a.ask(li, "Open this link?", "The link will be passed to the application registered for it.\n\n${shown_target(target)}", "Open", "Cancel", Msg.OpenUrl(target.clone()))
+        .Refuse(why) => a.tell(li, "Link blocked", "$why\n\n${shown_target(target)}")
+    }
+}

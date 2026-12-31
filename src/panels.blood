@@ -1,0 +1,488 @@
+/// Draws the settings page and the panels for quota, updates, worktrees and About.
+namespace bungur
+
+const POP_W: f32 = 300.0
+
+fn heading(l: Look, key: str, text: str, mut v: ui.View<Msg>) { v.text(key, text, v.style(ui.Style { color: .Some(l.ink), font: ui.Font.sized(13.0, ui.FACE_BOLD) })) }
+
+fn bar(l: Look, key: str, share: f64, width: f32, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style { bg: .Some(tint(l, 0.15)), corners: .Capsule })
+    let fill = v.style(ui.Style { bg: .Some(l.ink), corners: .Capsule })
+    v.stack(key, ui.Box.fixed(width, 4.0)) { mut v =>
+        v.rect("track", ui.Box.fixed(width, 4.0).with_style(track))
+        let w = width * std.num.clamp(share, 0.0, 1.0).to_f32()
+        if w >= 1.0 { v.rect("fill", ui.Box.fixed(w, 4.0).with_style(fill)) }
+    }
+}
+
+/// A floating card with its bottom left corner at `x`, `bottom`.
+fn pop_up(l: Look, x: f32, bottom: f32, w: Win, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let left = std.num.max(std.num.min(x, w.w - POP_W - 8.0), 8.0)
+    v.col("place", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left, bottom: w.h - bottom } }) { mut v =>
+        v.col("card", ui.Box { w: pt(POP_W), h: .Hug, gap: 14.0, style: panel(mut v, l), pad: ui.Insets.all(16.0) }) { mut v =>
+            hold(mut v)
+            body(mut v)
+        }
+    }
+}
+
+// Quota
+
+fn draw_quota(w: Win, l: Look, p: Provider, mut v: ui.View<Msg>) {
+    let found: Option<Meter> = .None
+    for m in w.shared.meters { if m.provider == p { found = .Some(m) } }
+    let .Some(m) = found else { return }
+    let button: f32 = if p == .Codex { 10.0 } else { 50.0 }
+    let utc = w.shared.now - w.shared.zone
+    pop_up(l, button + 44.0, w.h - 6.0, w, mut v) { mut v =>
+        let small = prose(mut v, l.ink, 10.0)
+        heading(l, "name", p.name(), mut v)
+        if m.loading {
+            v.row("loading", ui.Box { w: .Fill, h: pt(16.0), gap: 8.0, align: .Center }) { mut v =>
+                spinner("spin", 14.0, l.ink, mut v)
+                v.text("text", "Loading quota…", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+            }
+        } else if m.quota is .Some(q) {
+            if q.short is .Some(a) { draw_allowance(w, l, "5-hour", a, mut v) }
+            if q.weekly is .Some(a) { draw_allowance(w, l, "Weekly", a, mut v) }
+            if q.short is .None { v.text("why", "The ring shows weekly quota because no 5-hour quota was reported.", small) }
+        } else { v.text("problem", if m.snag is .Some(s) { s.text(p) } else { Snag.Unavailable.text(p) }, prose(mut v, l.ink, 13.0)) }
+        if m.updated > 0 { v.text("updated", "Last updated ${short_time(m.updated + w.shared.zone)}", small) }
+        let waits = m.blocked > utc
+        if waits { v.text("wait", "Refresh available ${time_left(m.blocked - utc)}", small) }
+        v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            if m.snag == .Some(Snag.NeedsPermission) { push_button(l, "Allow Keychain Access…", .Plain, true, Msg.AskQuota { provider: p, allowed: true }, mut v) } else { v.rect("none", ui.Box.fixed(1.0, 1.0)) }
+            push_button(l, "Refresh", .Strong, !m.loading && !waits, Msg.AskQuota { provider: p, allowed: false }, mut v)
+        }
+    }
+}
+
+fn draw_allowance(w: Win, l: Look, name: str, a: Allowance, mut v: ui.View<Msg>) {
+    v.col(name, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        let text = words(mut v, l.ink, 13.0, ui.FACE_REGULAR)
+        v.row("line", ui.Box { w: .Fill, h: pt(16.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("name", name, text)
+            v.text("left", "${a.left()}% remaining", text)
+        }
+        bar(l, "bar", (100.0 - a.used) / 100.0, POP_W - 32.0, mut v)
+        let when = if a.resets is .Some(t) { "Resets ${short_date(t + w.shared.zone)} at ${short_time(t + w.shared.zone)}" } else { "Reset time unavailable" }
+        v.text("when", when, prose(mut v, l.ink, 10.0))
+    }
+}
+
+// Updates
+
+fn fact(l: Look, name: str, value: str, mut v: ui.View<Msg>) {
+    v.row(name, ui.Box { w: .Fill, h: pt(14.0), gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("name", name, pt(60.0), pt(13.0), v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), text_trim: .Cap }))
+        v.text("value", value, words(mut v, l.ink, 11.0, ui.FACE_REGULAR))
+    }
+}
+
+fn draw_update(w: Win, l: Look, mut v: ui.View<Msg>) {
+    pop_up(l, w.w - POP_W - 8.0, w.h - 38.0, w, mut v) { mut v =>
+        let info = prose(mut v, l.quiet, 11.0)
+        match w.shared.update {
+            .Idle | .Ready { .. } => {}
+            .Checking { .. } => {
+                v.row("busy", ui.Box { w: .Fill, h: pt(16.0), gap: 10.0, align: .Center }) { mut v =>
+                    spinner("spin", 14.0, l.ink, mut v)
+                    v.text("text", "Checking for updates…", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+                }
+                ending(l, "Cancel", .Small, Msg.DropUpdate, mut v)
+            }
+            .Found { release } => {
+                heading(l, "title", "Update Available", mut v)
+                v.col("facts", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    fact(l, "Version:", release.version, mut v)
+                    if release.package is .Some(p) && p.size > 0 { fact(l, "Size:", file_size(p.size), mut v) }
+                    if release.published > 0 { fact(l, "Released:", short_date(release.published + w.shared.zone), mut v) }
+                }
+                v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), gap: 8.0, align: .Center }) { mut v =>
+                    push_button(l, "Skip", .Small, true, Msg.DropUpdate, mut v)
+                    push_button(l, "Later", .Small, true, Msg.DropUpdate, mut v)
+                    v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
+                    push_button(l, "Install and Relaunch", .SmallStrong, true, Msg.InstallUpdate, mut v)
+                }
+                if !release.page.is_empty() { link(l, "notes", "View Release Notes", Msg.OpenUrl(release.page.clone()), mut v) }
+            }
+            .Downloading { release, got } => {
+                heading(l, "title", "Downloading Update", mut v)
+                if release.fraction(got) is .Some(f) {
+                    bar(l, "bar", f, POP_W - 32.0, mut v)
+                    v.text("share", "${percent(f)}%", info)
+                } else { spinner("spin", 14.0, l.ink, mut v) }
+                ending(l, "Cancel", .Small, Msg.DropUpdate, mut v)
+            }
+            .Preparing(share) => {
+                heading(l, "title", "Preparing Update", mut v)
+                bar(l, "bar", share.to_f64() / 100.0, POP_W - 32.0, mut v)
+                v.text("share", "$share%", info)
+            }
+            .UpToDate { .. } => {
+                heading(l, "title", "No Updates Found", mut v)
+                v.text("detail", "You're already running the latest version.", info)
+                ending(l, "OK", .SmallStrong, Msg.DropUpdate, mut v)
+            }
+            .Failed { why } => {
+                heading(l, "title", "Update Failed", mut v)
+                v.text("detail", why, info)
+                v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                    push_button(l, "OK", .Small, true, Msg.DropUpdate, mut v)
+                    push_button(l, "Retry", .SmallStrong, true, Msg.Do(.CheckUpdates), mut v)
+                }
+            }
+        }
+    }
+}
+
+fn ending(l: Look, label: str, kind: Push, move msg: Msg, mut v: ui.View<Msg>) {
+    v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), align: .Center, justify: .End }) { mut v => push_button(l, label, kind, true, move msg, mut v) }
+}
+
+// About
+
+fn draw_about(w: Win, l: Look, mut v: ui.View<Msg>) {
+    v.stack("place", at(std.num.max((w.w - 320.0) / 2.0, 0.0), std.num.max((w.h - 372.0) / 2.0, 0.0))) { mut v =>
+        v.col("about", ui.Box { w: pt(320.0), h: .Hug, gap: 14.0, align: .Center, style: panel(mut v, l), pad: ui.Insets { left: 32.0, top: 36.0, right: 32.0, bottom: 32.0 } }) { mut v =>
+            hold(mut v)
+            if w.picture("app") is .Some(id) { v.image("icon", ui.Size { w: 128.0, h: 128.0 }, id) }
+            v.text("name", "Bungur", words(mut v, l.ink, 22.0, ui.FACE_BOLD))
+            v.row("version", ui.Box { w: .Fill, h: pt(30.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                v.text("label", "Version", words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
+                v.row("value", ui.Box { w: .Hug, h: pt(16.0), align: .Center }) { mut v =>
+                    v.on_click(Msg.OpenUrl("https://github.com/$RELEASES/releases/tag/v$VERSION"))
+                    v.text("text", VERSION, words(mut v, l.quiet, 11.0, ui.FACE_MONO))
+                }
+            }
+            v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                push_button(l, "Docs", .Plain, true, Msg.OpenUrl("https://github.com/$RELEASES#readme"), mut v)
+                push_button(l, "GitHub", .Plain, true, Msg.OpenUrl("https://github.com/$RELEASES"), mut v)
+            }
+        }
+    }
+}
+
+// Worktrees
+
+fn labelled(l: Look, name: str, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.col(name, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("label", name, words(mut v, l.quiet, 11.0, ui.FACE_REGULAR))
+        body(mut v)
+    }
+}
+
+/// A short list of names to choose from, inside a panel.
+fn name_list(l: Look, names: [str], now: str, mut v: ui.View<Msg>, pick: |str| -> Msg) {
+    v.scroll("list", ui.Box { w: .Fill, h: pt(std.num.min(names.len().to_f32() * 24.0, 168.0)) }) { mut v =>
+        for i in 0..names.len() {
+            let name = names[i].clone()
+            let skin = v.style(ui.Style { bg: if name == now { .Some(l.chosen) } else { .None }, hover_bg: .Some(l.chosen), radius: 5.0 })
+            v.row_at("name", i, ui.Box { w: .Fill, h: pt(24.0), align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.on_click(pick(name))
+                v.text_box("text", if name.is_empty() { "All repositories" } else { middle(name, 70) }, .Fill, pt(16.0), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+fn draw_tree(w: Win, l: Look, t: Tree, mut v: ui.View<Msg>) {
+    let width: f32 = 340.0
+    v.stack("place", at(std.num.max(std.num.min(t.x, w.w - width - 8.0), 8.0), t.y)) { mut v =>
+        v.col("tree", ui.Box { w: pt(width), h: .Hug, gap: 12.0, style: panel(mut v, l), pad: ui.Insets.all(16.0) }) { mut v =>
+            hold(mut v)
+            heading(l, "title", "New Worktree", mut v)
+            if t.repo is .Some(r) {
+                if t.fresh {
+                    labelled(l, "Branch name", mut v) { mut v => draw_line(l, t.branch, "feature/my-change", !t.naming, Msg.TreeForm(.Branch), mut v) }
+                } else {
+                    let free = r.free()
+                    labelled(l, "Branch", mut v) { mut v =>
+                        if free.is_empty() { v.text("none", "Every local branch is already checked out.", prose(mut v, l.quiet, 12.0)) } else {
+                            choice_face(l, "face", t.existing, Msg.TreeForm(.List), mut v)
+                            if t.listing { name_list(l, free, t.existing, mut v, { n => Msg.TreeForm(.Take(n.clone())) }) }
+                        }
+                    }
+                }
+                link(l, "swap", if t.fresh { "Use an existing branch…" } else { "Create a new branch instead" }, Msg.TreeForm(.Swap), mut v)
+                v.text("target", middle(t.target(), 52), words(mut v, l.quiet, 10.0, ui.FACE_REGULAR))
+                v.row("options", ui.Box { w: .Hug, h: pt(16.0), gap: 4.0, align: .Center }) { mut v =>
+                    v.on_click(Msg.TreeForm(.Options))
+                    sym(mut v, "arrow", if t.options { "chevron.down" } else { "chevron.right" }, 10.0, 8.0, 2u8, .Color { color: l.quiet })
+                    v.text("text", "Options", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+                }
+                if t.options { labelled(l, "Folder name", mut v) { mut v => draw_line(l, t.name, "", t.naming, Msg.TreeForm(.Name), mut v) } }
+            } else if !t.busy { v.text("outside", "Open a terminal in a Git repository to create a worktree.", prose(mut v, l.quiet, 12.0)) }
+            if !t.problem.is_empty() { v.text("problem", t.problem, prose(mut v, l.red, 10.0)) }
+            v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
+                if t.busy { spinner("spin", 14.0, l.ink, mut v) }
+                v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
+                push_button(l, "Cancel", .Plain, !t.busy || t.repo is .None, Msg.CloseModal, mut v)
+                push_button(l, "Create and Open", .Strong, t.ready(), Msg.TreeForm(.Create), mut v)
+            }
+        }
+    }
+}
+
+fn draw_trees(w: Win, l: Look, t: Trees, mut v: ui.View<Msg>) {
+    let width = std.num.min(680.0, w.w - 32.0)
+    v.stack("place", at((w.w - width) / 2.0, std.num.max(w.h * 0.06, 20.0))) { mut v =>
+        v.col("trees", ui.Box { w: pt(width), h: .Hug, gap: 16.0, style: panel(mut v, l), pad: ui.Insets.all(20.0) }) { mut v =>
+            hold(mut v)
+            v.row("top", ui.Box { w: .Fill, h: pt(22.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("title", "Manage Worktrees", words(mut v, l.ink, 17.0, ui.FACE_REGULAR))
+                push_button(l, "Refresh", .Plain, !t.busy, Msg.TreeList(.Refresh), mut v)
+            }
+            v.row("repository", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text("label", "Repository", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+                choice_face(l, "face", if t.only.is_empty() { "All repositories" } else { t.only }, Msg.TreeList(.List), mut v)
+                push_button(l, "Choose Repository…", .Plain, !t.busy, Msg.TreeList(.Choose), mut v)
+            }
+            if t.listing {
+                let names: Vec<str> = [""]
+                for r in t.repos { names.push(r.root.clone()) }
+                name_list(l, names, t.only, mut v, { n => Msg.TreeList(.Only(n.clone())) })
+            }
+            if t.repos.is_empty() {
+                v.col("none", ui.Box { w: .Fill, h: pt(120.0), align: .Center, justify: .Center }) { mut v => v.text("text", if t.busy { "" } else { "No repositories found in open terminals or the worktree folder. Choose a repository to manage its worktrees." }, prose(mut v, l.ink, 13.0)) }
+            } else {
+                v.scroll("repos", ui.Box { w: .Fill, h: pt(std.num.min(260.0, std.num.max(w.h - 260.0, 80.0))), gap: 16.0 }) { mut v =>
+                    for i in 0..t.repos.len() { if t.only.is_empty() || t.only == t.repos[i].root { draw_repo(l, t, i, mut v) } }
+                }
+            }
+            if !t.problem.is_empty() { v.text("problem", t.problem, prose(mut v, l.red, 13.0)) }
+            if t.removing is .Some((_, path)) {
+                v.col("ask", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(l.chosen), radius: 8.0 }) }) { mut v =>
+                    heading(l, "title", "Remove Worktree?", mut v)
+                    v.text("detail", "Remove $path? Its branch will be kept. Removal is refused if it contains uncommitted, untracked, or ignored files.", prose(mut v, l.ink, 11.0))
+                    v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                        push_button(l, "Cancel", .Plain, true, Msg.TreeList(.Keep), mut v)
+                        push_button(l, "Remove Worktree", .Strong, true, Msg.TreeList(.Remove), mut v)
+                    }
+                }
+            }
+            v.row("end", ui.Box { w: .Fill, h: pt(22.0), gap: 6.0, align: .Center }) { mut v =>
+                if t.busy {
+                    spinner("spin", 12.0, l.ink, mut v)
+                    v.text("text", "Running Git…", words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
+                }
+                v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
+                push_button(l, "Done", .Strong, !t.busy, Msg.TreeList(.Done), mut v)
+            }
+        }
+    }
+}
+
+fn draw_repo(l: Look, t: Trees, i: u64, mut v: ui.View<Msg>) {
+    v.col_at("repo", i, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        let gone = false
+        for x in t.repos[i].trees { if x.missing { gone = true } }
+        v.row("head", ui.Box { w: .Fill, h: pt(19.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets { right: 12.0 } }) { mut v =>
+            heading(l, "name", base_name(t.repos[i].root), mut v)
+            if gone { push_button(l, "Prune Missing", .Small, !t.busy, Msg.TreeList(.Prune(t.repos[i].root.clone())), mut v) }
+        }
+        v.text("path", t.repos[i].root, words(mut v, l.quiet, 12.0, ui.FACE_REGULAR))
+        for k in 0..t.repos[i].trees.len() {
+            let x = t.repos[i].trees[k].clone()
+            v.row_at("tree", k, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { top: 10.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    v.text("title", if !x.branch.is_empty() { x.branch } else if x.bare { "Bare repository" } else { "Detached HEAD" }, words(mut v, l.ink, 13.0, ui.FACE_MEDIUM))
+                    v.text("path", middle(x.path, 80), words(mut v, l.quiet, 10.0, ui.FACE_REGULAR))
+                    let note = words(mut v, l.ink, 10.0, ui.FACE_REGULAR)
+                    if x.main { v.text("main", "Main checkout", note) }
+                    if x.locked { v.text("locked", "Locked", note) }
+                    if x.missing { v.text("missing", "Missing directory", note) }
+                }
+                push_button(l, "Open Tab", .Plain, !x.bare && !x.missing && !t.busy, Msg.TreeList(.Open(x.path.clone())), mut v)
+                push_button(l, "Remove…", .Danger, !x.main && !x.bare && !x.locked && !t.busy, Msg.TreeList(.AskRemove { repo: t.repos[i].root.clone(), path: x.path.clone() }), mut v)
+            }
+            v.row_at("rule", k, ui.Box { w: .Fill, h: pt(1.0) }) { mut v => v.rect("ink", ui.Box { w: .Fill, h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) }
+        }
+    }
+}
+
+// Settings
+
+fn draw_page(w: Win, l: Look, p: Page, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(l.panel) })
+    let rule = v.style(ui.Style { bg: .Some(l.line) })
+    v.col("page", ui.Box.fill()) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: pt(TITLE_H), align: .Center, style: side, pad: ui.Insets { left: if w.top() > 0.0 { 78.0 } else { 8.0 } } }) { mut v =>
+            let skin = v.style(ui.Style { hover_bg: .Some(l.chosen), radius: 6.0 })
+            v.row("back", ui.Box { w: .Hug, h: pt(24.0), gap: 6.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.on_click(Msg.Settings(.Back))
+                v.describe_click_label("Back")
+                sym(mut v, "icon", "arrow.left", 14.0, 11.0, 1u8, .Color { color: l.ink })
+                v.text("text", "Back", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+            }
+        }
+        v.row("body", ui.Box.fill()) { mut v =>
+            v.col("side", ui.Box { w: pt(220.0), h: .Fill, gap: 4.0, style: side, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 24.0 } }) { mut v =>
+                section(l, p, "Appearance", [.Appearance, .Font, .Cursor], mut v)
+                section(l, p, "Terminal", [.Behavior, .Keyboard], mut v)
+                section(l, p, "Workspace", [.Window, .Worktrees], mut v)
+                section(l, p, "Application", [.Updates], mut v)
+            }
+            v.rect("edge", ui.Box { w: pt(1.0), h: .Fill, style: rule })
+            v.col("main", ui.Box.fill()) { mut v =>
+                v.scroll("form", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(32.0) }) { mut v =>
+                    v.text("title", p.category.title(), words(mut v, l.ink, 24.0, ui.FACE_REGULAR))
+                    v.rect("gap", ui.Box.fixed(1.0, 14.0))
+                    v.text("detail", p.category.detail(), prose(mut v, l.quiet, 13.0))
+                    v.rect("gap2", ui.Box.fixed(1.0, 20.0))
+                    v.col("rows", ui.Box { w: .Fill, h: .Hug, max_w: 840.0 }) { mut v =>
+                        let fields = p.fields()
+                        for i in 0..fields.len() {
+                            if i > 0 { v.row_at("rule", i, ui.Box { w: .Fill, h: pt(1.0) }) { mut v => v.rect("ink", ui.Box { w: .Fill, h: pt(1.0), style: rule }) } }
+                            draw_field(w, l, p, fields[i], mut v)
+                        }
+                    }
+                }
+                v.rect("line", ui.Box { w: .Fill, h: pt(1.0), style: rule })
+                v.col("end", ui.Box { w: .Fill, h: .Hug, max_w: 904.0, gap: 8.0, pad: ui.Insets.xy(32.0, 16.0) }) { mut v =>
+                    v.row("file", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("path", middle(p.path, 56), words(mut v, l.quiet, 13.0, ui.FACE_REGULAR))
+                        push_button(l, "Open Config File…", .Plain, true, Msg.Settings(.OpenFile), mut v)
+                    }
+                    if !p.problem.is_empty() { v.text("problem", p.problem, prose(mut v, l.red, 13.0)) }
+                    v.text("note", "Other options can be set in the config file. Some changes apply only to new windows.", prose(mut v, l.quiet, 10.0))
+                }
+            }
+        }
+    }
+    if !p.open.is_empty() { draw_choices(w, l, p, mut v) }
+}
+
+fn section(l: Look, p: Page, name: str, all: [Category], mut v: ui.View<Msg>) {
+    v.row(name, ui.Box { w: .Fill, h: pt(44.0), align: .End, pad: ui.Insets { left: 8.0, bottom: 6.0 } }) { mut v => v.text("text", name, words(mut v, l.quiet, 12.0, ui.FACE_REGULAR)) }
+    for c in all {
+        let chosen = c == p.category
+        let skin = v.style(ui.Style { bg: if chosen { .Some(l.chosen) } else { .None }, hover_bg: .Some(l.chosen), radius: 6.0 })
+        v.row("category:${c.title()}", ui.Box { w: .Fill, h: pt(32.0), gap: 8.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.on_click(Msg.Settings(.Show(c)))
+            v.describe_click_label(c.title())
+            sym(mut v, "icon", c.symbol(), 16.0, 12.0, 0u8, .Color { color: if chosen { l.accent } else { l.quiet } })
+            v.text("text", c.title(), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+fn form_row(l: Look, key: str, title: str, detail: str, mut v: ui.View<Msg>, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 88.0, gap: 24.0, align: .Center, pad: ui.Insets.xy(0.0, 22.0) }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("title", title, words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+            v.text("detail", detail, prose(mut v, l.quiet, 13.0))
+        }
+        control(mut v)
+    }
+}
+
+fn draw_field(w: Win, l: Look, p: Page, f: Field, mut v: ui.View<Msg>) {
+    match f {
+        .Pick { title, detail, key, .. } => {
+            let now = if p.value(key) is .Some(x) && !x.is_empty() { option_label(key, x) } else { "Default" }
+            form_row(l, key, title, detail, mut v) { mut v => choice_face(l, "face", now, Msg.Settings(.Open(key.clone())), mut v) }
+        }
+        .Text { title, detail, key } => form_row(l, key, title, detail, mut v) { mut v =>
+            v.row("box", ui.Box { w: pt(180.0), h: pt(26.0) }) { mut v =>
+                let editing = p.edit == key
+                draw_line(l, if editing { p.line.clone() } else { Line.of(p.value(key) ?? "") }, "Default", editing, Msg.Settings(.Edit(key.clone())), mut v)
+            }
+        }
+        .Tracker => form_row(l, "tracker", "Show AI quota tracker", "Display Claude and Codex usage in the workspace sidebar.", mut v) { mut v =>
+            let on = w.shared.tracker
+            v.stack("switch", ui.Box { w: pt(38.0), h: pt(22.0), style: v.style(ui.Style { bg: .Some(if on { l.accent } else { tint(l, 0.18) }), corners: .Capsule }) }) { mut v =>
+                v.on_click(Msg.Settings(.Tracker))
+                v.describe_click_label(if on { "Hide AI quota tracker" } else { "Show AI quota tracker" })
+                v.stack("knob", at(if on { 18.0 } else { 2.0 }, 2.0)) { mut v => v.rect("dot", ui.Box.fixed(18.0, 18.0).with_style(v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), corners: .Circle }))) }
+            }
+        }
+        .Placement => form_row(l, "new-tab-placement", "New button in horizontal tabs", "Choose where the new-tab button appears in horizontal layouts.", mut v) { mut v =>
+            choice_face(l, "face", if w.shared.plus_in_title { "Titlebar" } else { "Tab bar" }, Msg.Settings(.Open("new-tab-placement")), mut v)
+        }
+        .Folder => {
+            form_row(l, "folder", "Parent folder", "New worktrees are grouped by repository inside this folder.", mut v) { mut v =>
+                v.row("box", ui.Box { w: .Hug, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.text("path", middle(p.folder, 34), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+                    push_button(l, "Choose…", .Plain, true, Msg.Settings(.ChooseFolder), mut v)
+                    push_button(l, "Reset", .Plain, p.folder_set, Msg.Settings(.ResetFolder), mut v)
+                }
+            }
+            v.text("note", "Changing this setting does not move existing worktrees.", prose(mut v, l.quiet, 10.0))
+        }
+        .CheckNow => v.row("check", ui.Box { w: .Fill, h: pt(44.0), align: .Center }) { mut v => push_button(l, "Check for Updates Now", .Plain, true, Msg.Settings(.CheckNow), mut v) }
+    }
+}
+
+/// The open list of choices, right-aligned under its button.
+fn draw_choices(w: Win, l: Look, p: Page, mut v: ui.View<Msg>) {
+    let width: f32 = 260.0
+    let lines: Vec<(str, bool, Knob)> = []
+    if p.open == "new-tab-placement" {
+        lines.push(("Tab bar", !w.shared.plus_in_title, Knob.Placement(false)))
+        lines.push(("Titlebar", w.shared.plus_in_title, Knob.Placement(true)))
+    } else {
+        let own = p.own_value(p.open)
+        lines.push(("Default", own is .None, Knob.Choose { key: p.open.clone(), value: .None }))
+        for f in p.fields() {
+            if f is .Pick { key, options, .. } && key == p.open {
+                let now = p.value(key)
+                for c in choices(now, options) { lines.push((option_label(key, c), own is .Some(o) && o == c, Knob.Choose { key: key.clone(), value: .Some(c.clone()) })) }
+            }
+        }
+    }
+    let h = std.num.min(lines.len().to_f32() * 24.0 + 10.0, 260.0)
+    let top = std.num.max(std.num.min(p.open_y, w.h - h - 8.0), 8.0)
+    let left = std.num.max(std.num.min(p.open_x - width, w.w - width - 8.0), 8.0)
+    let over = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.0)) })
+    v.stack("choices", ui.Box.fill().with_style(over)) { mut v =>
+        v.on_click(Msg.Settings(.Open(p.open.clone())))
+        v.stack("place", at(left, top)) { mut v =>
+            v.stack("menu", ui.Box { w: pt(width), h: pt(h), style: panel(mut v, l) }) { mut v =>
+                hold(mut v)
+                v.scroll("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+                    for i in 0..lines.len() {
+                        let skin = v.style(ui.Style { hover_bg: .Some(l.chosen), radius: 5.0 })
+                        v.row_at("choice", i, ui.Box { w: .Fill, h: pt(24.0), gap: 6.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            v.on_click(Msg.Settings(lines[i].2.clone()))
+                            v.text_box("text", lines[i].0, .Fill, pt(16.0), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+                            if lines[i].1 { sym(mut v, "on", "checkmark", 12.0, 10.0, 2u8, .Color { color: l.accent }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The question about what is on the clipboard, or about to go there.
+fn draw_clip(w: Win, l: Look, kind: ClipKind, text: str, mut v: ui.View<Msg>) {
+    let width = std.num.min(480.0, w.w - 32.0)
+    let (why, no, yes) = match kind {
+        .Paste => ("Pasting this text to the terminal may be dangerous as it looks like some commands may be executed.", "Cancel", "Paste")
+        .Read => ("An application is attempting to read from the clipboard.\nThe current clipboard contents are shown below.", "Deny", "Allow")
+        .Write => ("An application is attempting to write to the clipboard.\nThe content to write is shown below.", "Deny", "Allow")
+    }
+    let lines = text.lines()
+    v.stack("place", at((w.w - width) / 2.0, 0.0)) { mut v =>
+        v.col("clip", ui.Box { w: pt(width), h: pt(270.0), gap: 8.0, style: panel(mut v, l) }) { mut v =>
+            hold(mut v)
+            v.row("head", ui.Box { w: .Fill, h: pt(74.0), gap: 16.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                sym(mut v, "icon", "exclamationmark.triangle.fill", 42.0, 34.0, 0u8, .Color { color: l.bell })
+                v.text_box("why", why, .Fill, pt(36.0), prose(mut v, l.ink, 13.0))
+            }
+            v.row("middle", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                let field = v.style(ui.Style { bg: .Some(tint(l, 0.05)), border_w: 1.0, border: .Some(l.line), radius: 5.0, clip_children: true })
+                v.scroll("text", ui.Box { w: .Fill, h: .Fill, style: field, pad: ui.Insets.all(6.0) }) { mut v =>
+                    let ink = words(mut v, l.ink, 12.0, ui.FACE_MONO)
+                    // A very long text is cut here; all of it is still pasted.
+                    for i in 0..std.num.min(lines.len(), 200) { v.row_at("line", i, ui.Box { w: .Fill, h: pt(16.0) }) { mut v => v.text("words", if lines[i].is_empty() { " " } else { middle(lines[i], 400) }, ink) } }
+                }
+            }
+            v.row("ends", ui.Box { w: .Fill, h: pt(40.0), gap: 8.0, align: .Start, justify: .Center }) { mut v =>
+                push_button(l, no, .Plain, true, Msg.ClipAnswer(false), mut v)
+                push_button(l, yes, .Strong, true, Msg.ClipAnswer(true), mut v)
+            }
+        }
+    }
+}

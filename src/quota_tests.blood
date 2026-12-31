@@ -1,0 +1,62 @@
+namespace bungur
+
+// {"exp":100}, {"exp":9999999999,"https://api.openai.com/auth":{"chatgpt_account_id":"acct"}}; made up, not real logins.
+const OLD_JWT: str = "e30.eyJleHAiOjEwMH0.x"
+
+const NEW_JWT: str = "e30.eyJleHAiOjk5OTk5OTk5OTksImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0In19.x"
+
+test "Codex windows are told apart by their length" {
+    let body = "{\"rate_limit\":{\"primary_window\":{\"limit_window_seconds\":604800,\"used_percent\":25,\"reset_at\":1900000000},\"secondary_window\":{\"limit_window_seconds\":18000,\"used_percent\":130.5}}}"
+    let .Some(q) = parse_codex(std.bytes.of_str(body)) else { assert false; return }
+    assert q.weekly == .Some(Allowance { used: 25.0, resets: .Some(1_900_000_000) })
+    let .Some(a) = q.main() else { assert false; return }
+    assert a.left() == 0
+    assert parse_codex(std.bytes.of_str("{\"rate_limit\":{\"primary_window\":{\"limit_window_seconds\":18000,\"used_percent\":true}}}")) is .None
+    assert parse_codex(std.bytes.of_str("{}")) is .None
+}
+
+test "Claude windows" {
+    let .Some(q) = parse_claude(std.bytes.of_str("{\"five_hour\":null,\"seven_day\":{\"utilization\":57.6,\"resets_at\":\"2026-01-02T03:04:05Z\"}}")) else { assert false; return }
+    assert q.short is .None
+    let .Some(a) = q.main() else { assert false; return }
+    assert a.left() == 42 && a.resets == .Some(1_767_323_045)
+    assert parse_claude(std.bytes.of_str("{\"five_hour\":{\"utilization\":-1}}")) is .None
+}
+
+test "saved logins" {
+    match codex_login("{\"tokens\":{\"access_token\":\"$NEW_JWT\"}}", 200) { .Ok(l) => { assert l.account == "acct" }, .Err(_) => { assert false } }
+    assert codex_login("{\"tokens\":{\"access_token\":\"$OLD_JWT\"}}", 200) is .Err(.Expired)
+    assert codex_login("{\"auth_mode\":\"apikey\"}", 0) is .Err(.ApiKeyOnly)
+    assert codex_login("{\"OPENAI_API_KEY\":\"k\"}", 0) is .Err(.ApiKeyOnly)
+    assert codex_login("nonsense", 0) is .Err(.BadLogin)
+    assert codex_login("{\"tokens\":{\"access_token\":\"a b\"}}", 0) is .Err(.BadLogin)
+    assert claude_login("{\"claudeAiOauth\":{\"accessToken\":\"t\",\"expiresAt\":100000}}", 200) is .Err(.Expired)
+    assert claude_login("{\"claudeAiOauth\":{\"accessToken\":\"t\",\"expiresAt\":900000}}", 200) is .Ok(_)
+    assert claude_login("{\"apiKey\":\"k\"}", 0) is .Err(.ApiKeyOnly)
+}
+
+test "only top-level settings of the Codex config count" {
+    assert toml_word("# x\ncli_auth_credentials_store = \"keyring\" # why\n", "cli_auth_credentials_store") == "keyring"
+    assert toml_word("[a]\ncli_auth_credentials_store = \"keyring\"\n", "cli_auth_credentials_store") == ""
+}
+
+test "answers that hold no quota" {
+    assert judge(.Claude, Reply { status: 401u32 }) == .Err(.Expired)
+    assert judge(.Claude, Reply { status: 403u32 }) == .Err(.Forbidden)
+    assert judge(.Codex, Reply { status: 429u32, headers: "retry-after:90\n" }) == .Err(.Limited { seconds: 90 })
+    assert judge(.Codex, Reply { status: 429u32 }) == .Err(.Limited { seconds: 300 })
+    assert judge(.Codex, Reply { status: 200u32 }) == .Err(.Unavailable)
+}
+
+test "refreshes keep their distance and respect a cooldown" {
+    let m = Meter { provider: .Claude }
+    assert m.due(1000, false)
+    m.start(1000)
+    assert !m.due(5000, true) && m.summary() == "Loading quota"
+    m.finish(.Ok(Quota { short: .Some(Allowance { used: 58.0 }) }), 1001)
+    assert m.summary() == "5-hour: 42% remaining"
+    assert !m.due(1200, false) && m.due(1200, true) && m.due(1300, false)
+    m.start(1300)
+    m.finish(.Err(.Limited { seconds: 600 }), 1300)
+    assert !m.due(1800, true) && m.due(1900, true)
+}

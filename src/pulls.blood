@@ -1,0 +1,114 @@
+/// Finds the pull request of a branch: with the `gh` program when it is there, else from GitHub directly.
+namespace bungur
+
+/// Reads what `gh pr view BRANCH --json …` did.
+pub fn parse_gh(r: Ran, branch: str) -> Pull {
+    if r.code != 0i32 {
+        let said = (if r.err.trim().is_empty() { r.out.clone() } else { r.err.clone() }).trim()
+        let start = "no pull requests found for branch "
+        if r.code != 1i32 || !said.starts_with(start) { return .Unavailable }
+        let name = std.json.decode<str>(said[start.len()..said.len()].clone()) catch { std.json.Bad { .. } => return .Unavailable }
+        let at = name.find(":") catch { NotFound => return if name == branch { .Missing } else { .Unavailable } }
+        return if name[at + 1..name.len()] == branch { .Missing } else { .Unavailable }
+    }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(r.out))
+        let number = c.field("number")?.as_u64()?
+        let url = c.field("url")?.as_str()?
+        let draft = c.field("isDraft")?.as_bool()?
+        let state = c.field("state")?.as_str()?
+        if number == 0 || !url.starts_with("https://") || c.field("headRefName")?.as_str()? != branch { return .Unavailable }
+        let clash = (c.opt_str("mergeable")? ?? "") == "CONFLICTING"
+        match state {
+            "OPEN" => .Found { number, state: if clash { .Conflict } else if draft { .Draft } else { .Open }, url }
+            "MERGED" => .Found { number, state: .Merged, url }
+            "CLOSED" => .Found { number, state: .Closed, url }
+            _ => .Unavailable
+        }
+    } catch { std.json.Bad { .. } => .Unavailable }
+}
+
+/// Reads one pull request from GitHub's API and checks that it is the one asked for.
+pub fn parse_api(c: std.json.Cursor, branch: str, head: str, base: str) -> Pull {
+    try {
+        let number = c.field("number")?.as_u64()?
+        let url = c.field("html_url")?.as_str()?
+        let from_branch = c.field("head")?
+        let .Some(repo) = from_branch.opt_field("repo")? else { return .Unavailable }
+        let full = repo.field("full_name")?.as_str()?
+        if number == 0 || from_branch.field("ref")?.as_str()? != branch || std.text.ascii_lower_str(full) != std.text.ascii_lower_str(head) { return .Unavailable }
+        if std.text.ascii_lower_str(url) != std.text.ascii_lower_str("https://github.com/$base/pull/$number") { return .Unavailable }
+        let draft = c.field("draft")?.as_bool()?
+        let clash = !(c.opt_bool("mergeable")? ?? true)
+        match c.field("state")?.as_str()? {
+            "open" => .Found { number, state: if clash { .Conflict } else if draft { .Draft } else { .Open }, url }
+            "closed" => .Found { number, state: if c.opt_str("merged_at")? is .Some(_) { .Merged } else { .Closed }, url }
+            _ => .Unavailable
+        }
+    } catch { std.json.Bad { .. } => .Unavailable }
+}
+
+/// A finished lookup: how many seconds it stays good, and until when (Unix seconds) GitHub wants no more requests.
+pub struct Looked { pub pull: Pull, pub fresh: u64, pub quiet_until: i64 = 0 }
+
+/// Looks the pull request up. `quiet_until` is what an earlier lookup returned.
+pub fn look_up_pull(root: str, branch: str, quiet_until: i64, around: Around) -> Looked needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if find_program("gh", around.path) is .Some(gh) && run_tool(gh, ["pr", "view", branch.clone(), "--json", "number,state,isDraft,url,headRefName,mergeable"], root, 10, 1_048_576) is .Some(r) {
+        let p = parse_gh(r, branch)
+        if p != Pull.Unavailable { return Looked { pull: p, fresh: 15 } }
+    }
+    let quiet = quiet_until
+    let p = if quiet > std.time.wall_ns() / 1_000_000_000 { Pull.Unavailable } else { ask_github(root, branch, mut quiet, around.token) }
+    // GitHub allows only 60 requests an hour without a token, shared by every tab.
+    let fresh: u64 = if around.token.is_empty() && p != Pull.Unavailable { 300 } else { 15 }
+    Looked { pull: p, fresh, quiet_until: quiet }
+}
+
+fn setting(root: str, key: str) -> str needs { std.sys.Process } { (git_text(root, ["config", "--get", key.clone()]) ?? "").trim() }
+
+fn ask_github(root: str, branch: str, mut quiet: i64, token: str) -> Pull needs { std.sys.Process, std.sys.Clock } {
+    let remotes = remote_names(root)
+    if remotes.is_empty() { return .Unavailable }
+    let base_remote = if remotes.contains("upstream") { "upstream" } else if remotes.contains("origin") { "origin" } else { remotes[0].clone() }
+    let head_remote = setting(root, "branch.$branch.pushRemote")
+    if head_remote.is_empty() { head_remote = setting(root, "remote.pushDefault") }
+    if head_remote.is_empty() { head_remote = if remotes.contains("origin") { "origin" } else { setting(root, "branch.$branch.remote") } }
+    if !remotes.contains(head_remote) { head_remote = if remotes.contains("origin") { "origin" } else { base_remote.clone() } }
+    let .Some(base) = repository_name((git_text(root, ["remote", "get-url", "--", base_remote]) ?? "").trim()) else { return .Unavailable }
+    let .Some(head) = repository_name((git_text(root, ["remote", "get-url", "--", head_remote]) ?? "").trim()) else { return .Unavailable }
+    let owner = head.split("/")[0].clone()
+    for state in ["open", "closed"] {
+        let url = "https://api.github.com/repos/$base/pulls?"
+        std.url.push_query(mut url, "head", "$owner:$branch")
+        url.push("&state=$state&sort=created&direction=desc&per_page=1")
+        let .Some(list) = github(url, mut quiet, token) else { return .Unavailable }
+        try {
+            let c = std.json.Cursor.new(list.view_of())
+            let .Some(first) = c.next_elem()? else { continue }
+            let p = parse_api(first, branch, head, base)
+            if state == "closed" { return p }
+            let .Found { number, .. } = p else { return .Unavailable }
+            // The list leaves out whether the branch can be merged; the single request has it.
+            let .Some(one) = github("https://api.github.com/repos/$base/pulls/$number", mut quiet, token) else { return .Unavailable }
+            return parse_api(std.json.Cursor.new(one.view_of()), branch, head, base)
+        } catch { std.json.Bad { .. } => return .Unavailable }
+    }
+    .Missing
+}
+
+/// Asks GitHub's API; a rate limit moves `quiet` to when it ends.
+fn github(url: str, mut quiet: i64, token: str) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Clock } {
+    let q = Request { url: url.clone(), headers: ["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28", "User-Agent: Bungur"] }
+    if !token.is_empty() { q.headers.push("Authorization: Bearer $token") }
+    let .Some(r) = fetch(q) else { return .None }
+    if r.status == 200u32 { return .Some(r.body) }
+    let retry = r.header("retry-after")
+    if r.status == 429u32 || (r.status == 403u32 && (r.header("x-ratelimit-remaining") == .Some("0") || retry is .Some(_))) {
+        let now = std.time.wall_ns() / 1_000_000_000
+        let wait: i64 = 60
+        if r.header("x-ratelimit-reset") is .Some(v) && whole(v) is .Some(at) { wait = std.num.max(wait, at.to_i64() - now) }
+        if retry is .Some(v) && whole(v) is .Some(secs) { wait = std.num.max(wait, std.num.min(secs, 86_400).to_i64()) }
+        quiet = now + wait
+    }
+    .None
+}

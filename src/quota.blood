@@ -1,0 +1,270 @@
+/// How much of the Claude and Codex subscriptions is left, asked for with the logins those tools already keep.
+/// Tokens only ever go to their own service, are never written anywhere and never appear in a message.
+namespace bungur
+
+@derive(Copy, Eq, Show)
+pub enum Provider { Codex, Claude }
+
+pub fn Provider.name(p: Provider) -> str { match p { .Codex => "Codex", .Claude => "Claude Code" } }
+
+fn Provider.login(p: Provider) -> str { match p { .Codex => "codex login", .Claude => "claude auth login" } }
+
+/// Why there is no quota to show.
+@derive(Copy, Eq, Show)
+pub enum Snag { NotSignedIn, BadLogin, ApiKeyOnly, Expired, NeedsPermission, Forbidden, Unavailable, Network, Limited { seconds: u64 } }
+
+pub fn Snag.text(s: Snag, p: Provider) -> str {
+    let name = p.name()
+    let login = p.login()
+    match s {
+        .NotSignedIn => "No local login found. Run $login in your terminal, then refresh."
+        .BadLogin => "Couldn't read the local login. Sign in with $login, then refresh."
+        .ApiKeyOnly => "Subscription quota isn't available for API-key logins."
+        .Expired => "The local login has expired. Open $name to renew it, then refresh."
+        .NeedsPermission => "Allow Keychain access to read your existing $name login."
+        .Forbidden => "This login can't access subscription quota. Check your subscription and sign in again."
+        .Unavailable => "Quota isn't available in this response. Try refreshing later."
+        .Network => "Couldn't reach $name. Check your connection, then refresh."
+        .Limited { .. } => "Too many quota requests. Refresh will be available after the cooldown."
+    }
+}
+
+/// One limit: how much of it is used, in percent, and when it starts over (Unix seconds).
+@derive(Copy, Eq, Show)
+pub struct Allowance { pub used: f64, pub resets: Option<i64> = .None }
+
+/// What is left, in whole percent.
+pub fn Allowance.left(a: Allowance) -> u64 { (std.num.clamp(100.0 - a.used, 0.0, 100.0) + 0.5).to_u64() }
+
+@derive(Copy, Eq, Show)
+pub struct Quota { pub short: Option<Allowance> = .None, pub weekly: Option<Allowance> = .None }
+
+/// The limit the ring shows: the 5-hour one when it is reported, also when nothing of it is left.
+pub fn Quota.main(q: Quota) -> Option<Allowance> { if q.short is .Some(a) { .Some(a) } else { q.weekly } }
+
+/// A login: the token, and for Codex the account it belongs to.
+struct Login { token: str, account: str = "" }
+
+/// The number at `key`; `.None` when it is missing or something else.
+fn number(c: std.json.Cursor, key: str) -> Option<f64> {
+    try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn part(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } {
+    try {
+        let .Some(f) = c.opt_field(key)? else { return .None }
+        if f.kind()? == std.json.Kind.Object { .Some(f) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+fn text_at(c: std.json.Cursor, key: str) -> str { if (try c.opt_str(key)) is .Ok(found) { found.clone() ?? "" } else { "" } }
+
+pub fn parse_codex(body: [u8]) -> Option<Quota> {
+    let c = std.json.Cursor.new(body)
+    let .Some(limits) = part(c, "rate_limit") else { return .None }
+    let q = Quota {}
+    for key in ["primary_window", "secondary_window"] {
+        let .Some(w) = part(limits, key) else { continue }
+        let .Some(used) = number(w, "used_percent") else { continue }
+        if used < 0.0 { continue }
+        let resets: Option<i64> = if number(w, "reset_at") is .Some(at) && at > 0.0 && at < 1.0e11 { .Some(at.to_i64()) } else { .None }
+        let a = Allowance { used, resets }
+        let span = number(w, "limit_window_seconds") ?? 0.0
+        if span == 18_000.0 { q.short = .Some(a) }
+        if span == 604_800.0 { q.weekly = .Some(a) }
+    }
+    if q.main() is .None { .None } else { .Some(q) }
+}
+
+pub fn parse_claude(body: [u8]) -> Option<Quota> {
+    let c = std.json.Cursor.new(body)
+    let q = Quota { short: claude_limit(c, "five_hour"), weekly: claude_limit(c, "seven_day") }
+    if q.main() is .None { .None } else { .Some(q) }
+}
+
+fn claude_limit(c: std.json.Cursor, key: str) -> Option<Allowance> {
+    let .Some(w) = part(c, key) else { return .None }
+    let .Some(used) = number(w, "utilization") else { return .None }
+    if used < 0.0 { return .None }
+    let when = text_at(w, "resets_at")
+    let resets: Option<i64> = try { .Some(std.time.parse_rfc3339(when)?.ns / 1_000_000_000) } catch { std.Malformed { .. } => .None }
+    .Some(Allowance { used, resets })
+}
+
+fn good_token(t: str) -> bool {
+    if t.is_empty() { return false }
+    for i in 0..t.len() { if t.byte(i) <= 32u8 || t.byte(i) >= 127u8 { return false } }
+    true
+}
+
+/// The claims of a JWT, unchecked: they are only used to notice that it has run out and whose it is.
+fn claims(token: str) -> Option<Vec<u8>> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    .Some(std.enc.base64_decode_vec_with(std.bytes.of_str(parts[1]), .UrlNoPad, .Lenient) catch { std.Malformed { .. } => return .None })
+}
+
+/// Reads Codex's `auth.json`. `now` is in Unix seconds.
+fn codex_login(text: str, now: i64) -> Result<Login, Snag> {
+    let b = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(b)
+    if (try c.kind()) != .Ok(std.json.Kind.Object) { return .Err(.BadLogin) }
+    if std.text.ascii_lower_str(text_at(c, "auth_mode")) == "apikey" { return .Err(.ApiKeyOnly) }
+    let .Some(tokens) = part(c, "tokens") else { return .Err(if text_at(c, "OPENAI_API_KEY").is_empty() { .BadLogin } else { .ApiKeyOnly }) }
+    let token = text_at(tokens, "access_token")
+    if !good_token(token) { return .Err(.BadLogin) }
+    if claims(token) is .Some(j) && number(std.json.Cursor.new(j.view_of()), "exp") is .Some(end) && end.to_i64() <= now { return .Err(.Expired) }
+    let account = text_at(tokens, "account_id")
+    for t in [text_at(tokens, "id_token"), token.clone()] {
+        if !account.is_empty() { break }
+        if claims(t) is .Some(j) && part(std.json.Cursor.new(j.view_of()), "https://api.openai.com/auth") is .Some(auth) { account = text_at(auth, "chatgpt_account_id") }
+    }
+    .Ok(Login { token, account: if good_token(account) { account } else { "" } })
+}
+
+/// Reads Claude Code's saved login.
+fn claude_login(text: str, now: i64) -> Result<Login, Snag> {
+    let b = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(b)
+    if (try c.kind()) != .Ok(std.json.Kind.Object) { return .Err(.BadLogin) }
+    let .Some(auth) = part(c, "claudeAiOauth") else { return .Err(if text_at(c, "apiKey").is_empty() { .BadLogin } else { .ApiKeyOnly }) }
+    let token = text_at(auth, "accessToken")
+    if !good_token(token) { return .Err(.BadLogin) }
+    if number(auth, "expiresAt") is .Some(ms) && (ms / 1000.0).to_i64() <= now { return .Err(.Expired) }
+    .Ok(Login { token })
+}
+
+/// The value of a top-level `key = "value"` line of a TOML file.
+fn toml_word(text: str, key: str) -> str {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") { return "" }
+        let at = line.find("=") catch { NotFound => continue }
+        if line[0..at].trim() != key { continue }
+        let parts = line[at + 1..line.len()].trim()
+        if parts.len() < 2 { return "" }
+        let mark = parts[0..1].clone()
+        if mark != "\"" && mark != "'" { return "" }
+        let end = parts.find_from(mark, 1) catch { NotFound => return "" }
+        return parts[1..end].clone()
+    }
+    ""
+}
+
+@derive(Copy)
+enum Kept { Absent, Locked, Unreadable }
+
+/// A password from the keychain. Without `allowed` it is only checked that one exists, because reading
+/// another app's item can make macOS ask.
+fn from_keychain(service: str, account: str, allowed: bool) -> Result<str, Kept> needs { std.sys.Process } {
+    let look = ["find-generic-password", "-s", service.clone(), "-a", account.clone()].to_vec()
+    if allowed { look.push("-w") }
+    let .Some(r) = run_tool("/usr/bin/security", look, "", 60, 1_048_576) else { return .Err(.Unreadable) }
+    if r.code == 44i32 { return .Err(.Absent) }
+    if r.code != 0i32 { return .Err(if allowed { .Unreadable } else { .Absent }) }
+    if allowed { .Ok(r.out.trim()) } else { .Err(.Locked) }
+}
+
+fn find_codex(home: str, allowed: bool, now: i64, around: Around) -> Result<Login, Snag> needs { std.sys.Process, std.sys.Fs } {
+    let root = around.codex.clone()
+    if root.is_empty() { root = "$home/.codex" }
+    let store = toml_word(read_file("$root/config.toml") ?? "", "cli_auth_credentials_store")
+    if store == "keyring" || store == "auto" {
+        let real_root = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => root.clone() }
+        let sum = std.crypto.sha256(std.bytes.of_str(real_root))
+        match from_keychain("Codex Auth", "cli|${std.enc.hex_str(sum[0..8])}", allowed) {
+            .Ok(text) => return codex_login(text, now)
+            .Err(why) => match why {
+                .Locked => return .Err(.NeedsPermission)
+                .Unreadable => if store == "keyring" { return .Err(.NeedsPermission) }
+                .Absent => if store == "keyring" { return .Err(.NotSignedIn) }
+            }
+        }
+    }
+    match read_file("$root/auth.json") { .Some(text) => codex_login(text, now), .None => .Err(.NotSignedIn) }
+}
+
+fn find_claude(home: str, now: i64, around: Around) -> Result<Login, Snag> needs { std.sys.Process, std.sys.Fs } {
+    let root = around.claude.clone()
+    if root.is_empty() {
+        root = "$home/.claude"
+        // Claude Code saves this item through the same tool, so reading it does not ask.
+        match from_keychain("Claude Code-credentials", around.user, true) {
+            .Ok(text) => return claude_login(text, now)
+            .Err(why) => if why is .Unreadable { return .Err(.NeedsPermission) }
+        }
+    }
+    match read_file("$root/.credentials.json") { .Some(text) => claude_login(text, now), .None => .Err(.NotSignedIn) }
+}
+
+/// What an answer means.
+pub fn judge(p: Provider, r: Reply) -> Result<Quota, Snag> {
+    match r.status {
+        200u32 => match (if p == Provider.Codex { parse_codex(r.body.view_of()) } else { parse_claude(r.body.view_of()) }) { .Some(q) => .Ok(q), .None => .Err(.Unavailable) }
+        401u32 => .Err(.Expired)
+        403u32 => .Err(.Forbidden)
+        429u32 => .Err(.Limited { seconds: if whole(r.header("retry-after") ?? "") is .Some(s) && s > 0 { std.num.min(s, 315_360_000) } else { 300 } })
+        _ => .Err(.Unavailable)
+    }
+}
+
+/// Finds the login and asks its service. Blocks.
+pub fn read_quota(p: Provider, home: str, allowed: bool, around: Around) -> Result<Quota, Snag> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    let login = match (if p == Provider.Codex { find_codex(home, allowed, now, around) } else { find_claude(home, now, around) }) { .Ok(l) => l, .Err(e) => return .Err(e) }
+    let q = Request { url: if p == Provider.Codex { "https://chatgpt.com/backend-api/wham/usage" } else { "https://api.anthropic.com/api/oauth/usage" } }
+    q.headers = ["Authorization: Bearer ${login.token}", "Accept: application/json", "User-Agent: Bungur"]
+    if p == Provider.Claude { q.headers.push("anthropic-beta: oauth-2025-04-20") }
+    if !login.account.is_empty() { q.headers.push("ChatGPT-Account-Id: ${login.account}") }
+    match fetch(q) { .Some(r) => judge(p, r), .None => .Err(.Network) }
+}
+
+/// Seconds between automatic refreshes, and the least between two requests.
+pub const QUOTA_EVERY: i64 = 300
+
+/// What the sidebar knows of one provider. Times are Unix seconds.
+@derive(Copy, Eq, Show)
+pub struct Meter {
+    pub provider: Provider
+    pub quota: Option<Quota> = .None
+    pub snag: Option<Snag> = .None
+    pub loading: bool = false
+    pub tried: i64 = 0
+    pub updated: i64 = 0
+    /// No request before this time.
+    pub blocked: i64 = 0
+}
+
+/// Whether a request may go out now. `forced` skips the pause but not a cooldown the service asked for.
+pub fn Meter.due(m: Meter, now: i64, forced: bool) -> bool { !m.loading && now >= m.blocked && (forced || m.tried == 0 || now - m.tried >= QUOTA_EVERY) }
+
+pub fn Meter.start(mut m: Meter, now: i64) {
+    m.loading = true
+    m.tried = now
+    m.quota = .None
+    m.snag = .None
+}
+
+pub fn Meter.finish(mut m: Meter, r: Result<Quota, Snag>, now: i64) {
+    m.loading = false
+    match r {
+        .Ok(q) => {
+            m.quota = .Some(q)
+            m.updated = now
+        }
+        .Err(s) => {
+            m.snag = .Some(s)
+            if s is .Limited { seconds } { m.blocked = now + seconds.to_i64() }
+        }
+    }
+}
+
+/// The second line of the tooltip.
+pub fn Meter.summary(m: Meter) -> str {
+    if m.loading { return "Loading quota" }
+    if m.quota is .Some(q) {
+        if q.short is .Some(a) { return "5-hour: ${a.left()}% remaining" }
+        if q.weekly is .Some(a) { return "Weekly: ${a.left()}% remaining" }
+    }
+    if m.snag is .Some(s) { s.text(m.provider) } else { "Quota not loaded" }
+}

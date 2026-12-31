@@ -1,0 +1,416 @@
+/// Requests from outside the windows: menu lines, Finder, AppleScript, Shortcuts and the control socket.
+namespace bungur
+
+/// The window that has the keys, or the first one that is open; the last resort is the hidden one that keeps
+/// the app running.
+pub fn App.main_window(a: App) -> u64 {
+    for i in 0..a.lives.len() { if !a.lives[i].closed && a.lives[i].win.active && a.lives[i].visible { return i } }
+    for i in 0..a.lives.len() { if !a.lives[i].closed && !a.lives[i].win.quick { return i } }
+    0
+}
+
+/// Handles everything the hooks have queued.
+pub fn App.hear(mut a: App, mut conns: Conns) needs { Desk } {
+    loop {
+        let text = mac_next() ?? return
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let li = a.main_window()
+        a.menus_at = 0
+        match text_at(c, "e") {
+            "pick" => a.popped(mut conns, text_at(c, "n"))
+            "reload" => a.act(mut conns, li, .ReloadConfig)
+            "menu" => if parse_action(text_at(c, "a")) is .Some(action) {
+                if a.lives[li].win.modal is .Settings(_) && !a.lives[li].closed && (action is .CloseSurface || action is .CloseTab) {
+                    // Closing first leaves the settings page.
+                    a.dismiss(li)
+                } else if a.lives[li].win.modal is .None || a.lives[li].closed { a.act(mut conns, li, action) } else if a.edit_menu(li, action) { a.lives[li].dirty = true } else if !(a.lives[li].win.modal is .Clip { .. }) {
+                    // A question waits for its answer; anything else gives way to the chosen line.
+                    a.dismiss(li)
+                    a.act(mut conns, li, action)
+                }
+            }
+            "open" => a.open_paths(mut conns, words_at(c, "paths"), .None)
+            "here" => a.open_paths(mut conns, words_at(c, "paths"), .Some(flag_at(c, "tabs")))
+            "script" => {
+                let id = number_at(c, "id").to_u64()
+                let answer = if part(c, "body") is .Some(b) { a.serve(mut conns, b) } else { refusal("Invalid request.") }
+                a.tell_scripts()
+                Mac.reply(id, std.bytes.of_str(answer))
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Copy, paste and select all from the menu while text is being typed over the window.
+fn App.edit_menu(mut a: App, li: u64, action: Action) -> bool needs { ui.WindowHost } {
+    match action {
+        .Paste => { if a.lives[li].sh.clipboard_read() is .Some(t) { a.modal_text(li, t) }; true }
+        .Copy(_) | .SelectAll => true
+        _ => false
+    }
+}
+
+fn words_at(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let .Some(list) = c.opt_field(key)? else { return out }
+        let at = list
+        while at.next_elem()? is .Some(x) { out.push(x.as_str()?) }
+    } catch { std.json.Bad { .. } => {
+        // A list that breaks off keeps what was read.
+        return out
+    } }
+    out
+}
+
+/// The `["KEY", "VALUE"]` pairs of a list, the other form that variables come in.
+fn pairs_at(c: std.json.Cursor, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    try {
+        let .Some(list) = c.opt_field(key)? else { return out }
+        let at = list
+        while at.next_elem()? is .Some(x) {
+            if x.kind()? != std.json.Kind.Array { return out }
+            let two = x
+            let .Some(name) = two.next_elem()? else { continue }
+            let .Some(value) = two.next_elem()? else { continue }
+            out.push((name.as_str()?, value.as_str()?))
+        }
+    } catch { std.json.Bad { .. } => {
+        // A list that breaks off keeps what was read.
+        return out
+    } }
+    out
+}
+
+fn flag_at(c: std.json.Cursor, key: str) -> bool { try { c.bool_or(key, false)? } catch { std.json.Bad { .. } => false } }
+
+fn number_at(c: std.json.Cursor, key: str) -> f64 { number(c, key) ?? 0.0 }
+
+// Finder
+
+/// Opens folders and scripts. `tabs` is set by the services; without it the config decides.
+fn App.open_paths(mut a: App, mut conns: Conns, paths: [str], tabs: Option<bool>) needs { Desk } {
+    let seen: Vec<str> = []
+    for raw in paths {
+        let path = real_path(raw)
+        let is_folder = try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => continue }
+        if tabs is .None && !is_folder {
+            a.ask_run(mut conns, path)
+            continue
+        }
+        let folder = if is_folder { path } else { std.path.parent(path) catch { NotFound => "/" } }
+        if seen.contains(folder) { continue }
+        seen.push(folder.clone())
+        let as_tab = tabs ?? !a.cfg.drop_in_window
+        let li = a.main_window()
+        if as_tab && !a.lives[li].closed && !a.lives[li].win.quick { a.new_tab(mut conns, li, Begin { cwd: folder }) } else { let _ = a.new_window(mut conns, Begin { cwd: folder }) }
+    }
+    let _ = mac_do("activate")
+}
+
+/// Asks before a file from Finder is run.
+fn App.ask_run(mut a: App, mut conns: Conns, path: str) needs { Desk } {
+    let li = a.main_window()
+    if a.lives[li].closed || a.lives[li].win.quick { li = a.new_window(mut conns, Begin {}) ?? return }
+    if has_control(path) {
+        a.tell(li, "Cannot Execute File", "This file's path contains hidden control characters, which could make Bungur run a different command than the one shown.")
+    } else { a.ask(li, "Allow Bungur to execute \"$path\"?", "", "Allow", "Cancel", Msg.RunFile { path: path.clone(), window: a.cfg.drop_in_window }) }
+}
+
+pub fn has_control(text: str) -> bool {
+    for c in text.chars() { let u: u32 = c; if u < 32u32 || (u >= 127u32 && u < 160u32) || (u >= 0x200Bu32 && u <= 0x200Fu32) || (u >= 0x202Au32 && u <= 0x202Eu32) || (u >= 0x2066u32 && u <= 0x2069u32) { return true } }
+    false
+}
+
+// Scripts
+
+fn refusal(why: str) -> str { "{\"ok\":false,\"error\":${std.json.encode(why)}}" }
+
+fn App.window_named(a: App, id: str) -> Option<u64> {
+    for i in 0..a.lives.len() { if !a.lives[i].closed && id == "window-${a.lives[i].win.id}" { return .Some(i) } }
+    .None
+}
+
+fn App.tab_named(a: App, id: str) -> Option<(u64, u64)> {
+    for i in 0..a.lives.len() {
+        if a.lives[i].closed { continue }
+        for t in a.lives[i].win.tabs.items { if id == "tab-${a.lives[i].win.id}-${t.id}" { return .Some((i, t.id)) } }
+    }
+    .None
+}
+
+fn App.terminal_named(a: App, id: str) -> Option<(u64, u64)> {
+    for i in 0..a.lives.len() {
+        if a.lives[i].closed { continue }
+        for p in 0..a.lives[i].win.panes.len() { if id == "terminal-${a.lives[i].win.panes[p].id}" { return .Some((i, p)) } }
+    }
+    .None
+}
+
+/// Reads the settings a request gives for the terminal it opens.
+fn read_begin(c: Option<std.json.Cursor>) -> Begin {
+    let .Some(b) = c else { return Begin {} }
+    let out = Begin { cwd: text_at(b, "workingDirectory"), command: text_at(b, "command"), input: text_at(b, "initialInput"), wait: flag_at(b, "waitAfterCommand") }
+    let size = number_at(b, "fontSize")
+    if size >= 1.0 { out.font = std.num.min(size, 255.0).to_f32() }
+    for pair in pairs_at(b, "environment") { out.env.push(pair.clone()) }
+    for pair in words_at(b, "environment") {
+        let at = pair.find("=") catch { NotFound => continue }
+        out.env.push((pair[0..at].clone(), pair[at + 1..pair.len()].clone()))
+    }
+    out
+}
+
+/// Takes the folder that `begin` leaves open from the terminal in front, and for a split its text size too.
+fn App.like_front(mut a: App, li: u64, begin: Begin, font: bool) -> Begin needs { Mac, Tty, std.sys.Fs } {
+    let from = a.here(li, true, font)
+    let out = begin.clone()
+    if out.cwd.is_empty() { out.cwd = from.cwd }
+    if out.font == 0.0 { out.font = from.font }
+    out
+}
+
+const TERMINAL_COMMANDS: [str; 11] = ["split", "focus", "close", "set_title_override", "perform_action", "input_text", "send_key", "send_mouse_button", "send_mouse_position", "send_mouse_scroll", "details"]
+
+fn App.made(a: App, li: u64) -> str {
+    let w = a.lives[li].win.id
+    let tab = if a.lives[li].win.tabs.items.is_empty() { 0 } else { a.lives[li].win.tabs.items[a.lives[li].win.tabs.selected].id }
+    "{\"ok\":true,\"window\":\"window-$w\",\"tab\":\"tab-$w-$tab\",\"terminal\":\"terminal-${a.lives[li].win.focused()}\"}"
+}
+
+/// Carries out one request and gives the answer as JSON.
+pub fn App.serve(mut a: App, mut conns: Conns, c: std.json.Cursor) -> str needs { Desk } {
+    let cmd = text_at(c, "cmd")
+    match cmd {
+        "new_window" => { let begin = read_begin(part(c, "config")); return match a.new_window(mut conns, begin) { .Some(li) => a.made(li), .None => refusal("The window did not open.") } }
+        "new_tab" => {
+            let begin = read_begin(part(c, "config"))
+            let named = text_at(c, "window")
+            let li = if named.is_empty() { a.main_window() } else { a.window_named(named) ?? return refusal("Window is no longer available.") }
+            if a.lives[li].closed || a.lives[li].win.quick { return match a.new_window(mut conns, begin) { .Some(n) => a.made(n), .None => refusal("The window did not open.") } }
+            let filled = a.like_front(li, begin, false)
+            a.new_tab(mut conns, li, filled)
+            return a.made(li)
+        }
+        "activate_window" | "close_window" => {
+            let li = a.window_named(text_at(c, "window")) ?? return refusal("Window is no longer available.")
+            if cmd == "close_window" { a.act(mut conns, li, .CloseWindow) } else { a.bring_forward(li) }
+            return "{\"ok\":true}"
+        }
+        "select_tab" | "close_tab" => {
+            let (li, tab) = a.tab_named(text_at(c, "tab")) ?? return refusal("Tab is no longer available.")
+            if cmd == "close_tab" { a.apply(mut conns, li, Msg.CloseTabId(tab)) } else {
+                if a.lives[li].win.tabs.index_of(tab) is .Some(t) { a.lives[li].win.tabs.select(t) }
+                a.refocus(li)
+                a.bring_forward(li)
+            }
+            return "{\"ok\":true}"
+        }
+        "quick_terminal" => {
+            let shown = false
+            for l in a.lives { if l.win.quick && l.visible && !l.closed { shown = true } }
+            if !shown { a.toggle_quick(mut conns) }
+            for l in a.lives { if l.win.quick && !l.closed { return "{\"ok\":true,\"terminal\":\"terminal-${l.win.focused()}\"}" } }
+            return refusal("The quick terminal did not open.")
+        }
+        "commands" => {
+            let out: Vec<str> = []
+            for x in a.cfg.commands { out.push("{\"title\":${std.json.encode(x.title)},\"description\":${std.json.encode(x.detail)},\"action\":${std.json.encode(x.action)}}") }
+            return "{\"ok\":true,\"commands\":[${std.text.join(out, ",")}]}"
+        }
+        "snapshot" => return "{\"ok\":true,\"snapshot\":${a.snapshot()}}"
+        "set_title_override" => if a.tab_named(text_at(c, "tab")) is .Some((li, tab)) {
+            if a.lives[li].win.tabs.index_of(tab) is .Some(t) { a.lives[li].win.tabs.items[t].title = text_at(c, "title") }
+            a.lives[li].dirty = true
+            return "{\"ok\":true}"
+        }
+        _ => {}
+    }
+    let known = false
+    for x in TERMINAL_COMMANDS { if x == cmd { known = true } }
+    if !known { return refusal("Invalid request: unknown command $cmd") }
+    let (li, p) = a.terminal_named(text_at(c, "terminal")) ?? return refusal("Terminal surface is no longer available.")
+    a.lives[li].dirty = true
+    a.serve_terminal(mut conns, li, p, cmd, c)
+}
+
+fn App.bring_forward(mut a: App, li: u64) needs { ui.WindowHost, Mac, std.sys.Clock } {
+    if a.lives[li].win.quick && !a.lives[li].visible { a.show_quick(li, true); return }
+    Mac.front(a.lives[li].win.id)
+    let _ = mac_do("activate")
+}
+
+/// The requests about one terminal: pane `p` of window `li`.
+fn App.serve_terminal(mut a: App, mut conns: Conns, li: u64, p: u64, cmd: str, c: std.json.Cursor) -> str needs { Desk } {
+    let id = a.lives[li].win.panes[p].id
+    match cmd {
+        "split" => {
+            let .Some(dir) = dir_of(text_at(c, "direction")) else { return refusal("Unknown split direction: ${text_at(c, "direction")}") }
+            a.focus_pane(li, id)
+            let filled = a.like_front(li, read_begin(part(c, "config")), true)
+            let made = a.split(mut conns, li, id, dir, filled)
+            "{\"ok\":true,\"window\":\"window-${a.lives[li].win.id}\",\"terminal\":\"terminal-$made\"}"
+        }
+        "focus" => {
+            a.focus_pane(li, id)
+            a.bring_forward(li)
+            "{\"ok\":true}"
+        }
+        "close" => { a.focus_pane(li, id); a.act(mut conns, li, .CloseSurface); "{\"ok\":true}" }
+        "set_title_override" => { a.lives[li].win.panes[p].label = text_at(c, "title"); "{\"ok\":true}" }
+        "perform_action" => {
+            let .Some(action) = parse_action(text_at(c, "action")) else { return "{\"ok\":true,\"result\":false}" }
+            a.focus_pane(li, id)
+            let can = a.can(li, action)
+            if can { a.act(mut conns, li, action) }
+            "{\"ok\":true,\"result\":$can}"
+        }
+        "input_text" => {
+            // Sent the way a paste is, so that the program can tell it from keys.
+            let text = text_at(c, "text")
+            if a.lives[li].win.panes[p].readonly || text.is_empty() { return "{\"ok\":true}" }
+            let _ = conns.send(id, a.lives[li].win.panes[p].state.term.encode_paste(text).view_of())
+            "{\"ok\":true}"
+        }
+        "send_key" => {
+            let .Some(mods) = read_mods(text_at(c, "modifiers")) else { return refusal("Unknown modifier in: ${text_at(c, "modifiers")}") }
+            let name = std.text.ascii_lower_str(text_at(c, "key"))
+            let .Some(key) = named_key(name.replace("-", "_").replace(" ", "_")) else { return refusal("Unknown key name: ${text_at(c, "key")}") }
+            let typed = if key is .Char(cp) && !mods.ctrl && !mods.super_key && std.text.Char.check(if mods.shift && cp >= 'a' && cp <= 'z' { cp - 32u32 } else { cp }) is .Some(ch) { let s = ""; std.text.push_char(mut s, ch); s } else { "" }
+            let press = vt.KeyEvent { key, mods, action: if text_at(c, "action") == "release" { .Release } else { .Press }, text: typed }
+            let bytes = a.lives[li].win.panes[p].state.term.encode_key(press, .Both)
+            if !a.lives[li].win.panes[p].readonly && bytes.len() > 0 { let _ = conns.send(id, bytes.view_of()) }
+            "{\"ok\":true}"
+        }
+        "send_mouse_button" | "send_mouse_position" | "send_mouse_scroll" => a.serve_mouse(mut conns, li, p, cmd, c)
+        "details" => {
+            let state = a.lives[li].win.panes[p].cwd.clone()
+            let text = match text_at(c, "detail") {
+                "title" => if a.lives[li].win.panes[p].label.is_empty() { a.lives[li].win.panes[p].title.clone() } else { a.lives[li].win.panes[p].label.clone() }
+                "workingDirectory" => state
+                "allContents" => a.lives[li].win.panes[p].state.term.format_plain(ALL_ROWS)
+                "selectedText" => if a.lives[li].win.panes[p].state.selection is .Some(_) { a.lives[li].win.panes[p].state.term.selected_text() } else { "" }
+                "visibleText" => a.lives[li].win.panes[p].state.term.format_plain(0)
+                other => return refusal("Unknown detail: $other")
+            }
+            "{\"ok\":true,\"text\":${std.json.encode(text)}}"
+        }
+        _ => refusal("Invalid request.")
+    }
+}
+
+/// `shift, control, option, command` in any order. `.None` for a word that is none of them.
+pub fn read_mods(text: str) -> Option<vt.KeyMods> {
+    let m = vt.KeyMods {}
+    for raw in text.split(",") {
+        match std.text.ascii_lower_str(raw.trim()) {
+            "" => {}
+            "shift" => m.shift = true
+            "control" | "ctrl" => m.ctrl = true
+            "option" | "alt" => m.alt = true
+            "command" | "cmd" | "super" => m.super_key = true
+            _ => return .None
+        }
+    }
+    .Some(m)
+}
+
+/// Mouse events from scripts. Each terminal keeps the place its last one named.
+fn App.serve_mouse(mut a: App, mut conns: Conns, li: u64, p: u64, cmd: str, c: std.json.Cursor) -> str needs { Desk } {
+    let .Some(mods) = read_mods(text_at(c, "modifiers")) else { return refusal("Unknown modifier in: ${text_at(c, "modifiers")}") }
+    let id = a.lives[li].win.panes[p].id
+    let now = std.sys.Clock.now()
+    let (x, y) = if cmd == "send_mouse_position" { (number_at(c, "x").to_f32(), number_at(c, "y").to_f32()) } else { a.lives[li].win.panes[p].pointer }
+    a.lives[li].win.panes[p].pointer = (x, y)
+    let m = a.lives[li].win.panes[p].state.metrics
+    let (col, row) = m.hit_cell(x, y, a.lives[li].win.panes[p].state.term.size())
+    let button: vt.MouseButton = match text_at(c, "button") { "right" => .Right, "middle" => .Middle, _ => .Left }
+    let input: termview.PaneInput = match cmd {
+        "send_mouse_position" => .PointerMove { col, row, x_pt: x, y_pt: y, mods }
+        "send_mouse_scroll" => {
+            let lines = number_at(c, "y")
+            let n = if flag_at(c, "precision") { lines / std.num.max(m.cell_h, 1.0).to_f64() } else { lines }
+            .Scroll { delta_lines: std.f64.round(n).to_i64(), mods, col, row, x_pt: x, y_pt: y }
+        }
+        _ => if text_at(c, "action") == "release" { .PointerUp { button, col, row, x_pt: x, y_pt: y, mods } } else { .PointerDown { button, col, row, x_pt: x, y_pt: y, clicks: .Single, mods } }
+    }
+    a.lives[li].win.panes[p].state.handle_input(input, now, mut a.actions)
+    a.owner(li, id)
+    "{\"ok\":true}"
+}
+
+/// The windows, tabs and terminals as scripts see them. The window with the keys comes first.
+pub fn App.snapshot(a: App) -> str needs { Mac, Tty } {
+    let windows: Vec<str> = []
+    let tabs: Vec<str> = []
+    let terminals: Vec<str> = []
+    let order: Vec<u64> = [a.main_window()]
+    for i in 0..a.lives.len() { if i != order[0] { order.push(i) } }
+    for li in order {
+        if a.lives[li].closed { continue }
+        let w = "window-${a.lives[li].win.id}"
+        let quick = a.lives[li].win.quick
+        for i in 0..a.lives[li].win.tabs.items.len() {
+            let t = "tab-${a.lives[li].win.id}-${a.lives[li].win.tabs.items[i].id}"
+            if !quick { tabs.push("{\"id\":\"$t\",\"window\":\"$w\",\"title\":${std.json.encode(a.lives[li].win.tab_title(i))},\"override\":${std.json.encode(a.lives[li].win.tabs.items[i].title)},\"index\":${i + 1},\"selected\":${i == a.lives[li].win.tabs.selected},\"focused\":\"terminal-${a.lives[li].win.tabs.items[i].focus}\"}") }
+            for id in a.lives[li].win.tabs.items[i].splits.panes() {
+                let .Some(p) = a.lives[li].win.pane_index(id) else { continue }
+                let (pid, tty) = a.process_of(id)
+                let place = if quick { "\"kind\":\"quick\"" } else { "\"kind\":\"normal\",\"window\":\"$w\",\"tab\":\"$t\"" }
+                let title = if a.lives[li].win.panes[p].title.is_empty() { a.lives[li].win.tab_title(i) } else { a.lives[li].win.panes[p].title.clone() }
+                terminals.push("{\"id\":\"terminal-$id\",$place,\"title\":${std.json.encode(title)},\"override\":${std.json.encode(a.lives[li].win.panes[p].label)},\"cwd\":${std.json.encode(a.lives[li].win.panes[p].cwd)},\"pid\":$pid,\"tty\":${std.json.encode(tty)}}")
+            }
+        }
+        if !quick && !a.lives[li].win.tabs.items.is_empty() { windows.push("{\"id\":\"$w\",\"title\":${std.json.encode(a.lives[li].win.title())},\"selected\":\"tab-${a.lives[li].win.id}-${a.lives[li].win.tabs.items[a.lives[li].win.tabs.selected].id}\"}") }
+    }
+    "{\"name\":\"Bungur\",\"version\":\"$VERSION\",\"scripts\":${a.cfg.scripts},\"shortcuts\":\"${match a.cfg.shortcuts { .Ask => "ask", .Allow => "allow", .Deny => "deny" }}\",\"windows\":[${std.text.join(windows, ",")}],\"tabs\":[${std.text.join(tabs, ",")}],\"terminals\":[${std.text.join(terminals, ",")}]}"
+}
+
+/// The process in the foreground and the terminal device.
+fn App.process_of(a: App, pane: u64) -> (i64, str) needs { Mac, Tty } {
+    for w in a.wakes {
+        if w.pane != pane { continue }
+        let buf = Vec.filled<u8>(128, 0u8)
+        let n = Mac.tty(w.fd, mut buf)
+        let front = Tty.tcgetpgrp(w.fd)
+        return (std.num.max(front, 0i32).to_i64(), if n > 0 && n.to_u64() <= buf.len() { std.text.from_utf8_lossy(buf[0..n.to_u64()]) } else { "" })
+    }
+    (0, "")
+}
+
+pub fn App.tell_scripts(mut a: App) needs { Mac, Tty } {
+    let text = a.snapshot()
+    if text == a.snap_text { return }
+    Mac.snapshot(std.bytes.of_str(text))
+    a.snap_text = text
+}
+
+/// Gives macOS the menus and scripts the windows, when either changed.
+pub fn App.tell_mac(mut a: App) needs { Mac, Tty } {
+    if a.headless || a.lives.is_empty() { return }
+    let text = a.menu_bar(a.main_window())
+    if text != a.menu_text {
+        Mac.menu(std.bytes.of_str(text))
+        a.menu_text = text
+    }
+    a.tell_scripts()
+}
+
+/// Turns secure keyboard entry on while it is wanted: by the menu, or because a password is being typed.
+pub fn App.guard(mut a: App) needs { Mac } {
+    if a.headless || a.lives.is_empty() { return }
+    let li = a.main_window()
+    let hidden = false
+    if !a.lives[li].closed && a.lives[li].win.active {
+        let focus = a.lives[li].win.focused()
+        for w in a.wakes { if w.pane == focus && Mac.hides_input(w.fd) == 1i32 { hidden = true } }
+    }
+    let held = Mac.secure(if a.saved.secure || (a.cfg.auto_secure && hidden) { 1i32 } else { 0i32 }) != 0i32
+    for i in 0..a.lives.len() {
+        let on = held && a.cfg.show_secure && i == li
+        if a.lives[i].win.secure != on { a.lives[i].win.secure = on; a.lives[i].dirty = true }
+    }
+    a.secure_held = held
+}

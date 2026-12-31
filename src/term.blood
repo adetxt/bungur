@@ -1,0 +1,400 @@
+/// What the actions on one terminal do: selecting, copying, pasting, finding, scrolling and saving text.
+namespace bungur
+
+const ALL_ROWS: u64 = 10_000_000
+
+/// The index of window `li`'s pane with the keys.
+pub fn App.front(a: App, li: u64) -> Option<u64> { a.lives[li].win.pane_index(a.lives[li].win.focused()) }
+
+/// The folder the title bar speaks of: the checkout the terminal is in, or else its folder.
+pub fn App.checkout(a: App, li: u64) -> str {
+    if !a.lives[li].win.tabs.items.is_empty() && a.lives[li].win.folder_of(a.lives[li].win.tabs.selected) is .Some(f) && f.status is .Some(s) && !s.root.is_empty() { s.root.clone() } else { a.here_always(li) }
+}
+
+pub fn App.here_always(a: App, li: u64) -> str { if a.front(li) is .Some(p) { a.lives[li].win.panes[p].cwd.clone() } else { "/" } }
+
+fn App.with_focus(mut a: App, li: u64, input: termview.PaneInput) needs { std.sys.Clock } {
+    if a.front(li) is .Some(p) {
+        a.lives[li].win.panes[p].state.handle_input(input, std.sys.Clock.now(), mut a.actions)
+        a.owner(li, a.lives[li].win.panes[p].id)
+        a.lives[li].dirty = true
+    }
+}
+
+fn App.scroll(mut a: App, li: u64, to: vt.ScrollTarget) {
+    if a.front(li) is .Some(p) {
+        a.lives[li].win.panes[p].state.term.scroll(to)
+        a.lives[li].win.panes[p].state.snap_dirty = true
+        a.lives[li].dirty = true
+    }
+}
+
+/// Shows line `row`, counted from the oldest, at the top.
+fn App.scroll_to_row(mut a: App, li: u64, row: u64) {
+    let .Some(p) = a.front(li) else { return }
+    let past = a.lives[li].win.panes[p].state.term.scrollback_len()
+    let now = past - std.num.min(a.lives[li].win.panes[p].state.term.viewport_offset(), past)
+    // Positive steps go back in time.
+    a.scroll(li, vt.ScrollTarget.Delta(now.to_i64() - std.num.min(row, past).to_i64()))
+}
+
+pub fn Pane.select(mut p: Pane, s: Option<vt.Selection>) { p.state.set_selection(s) }
+
+fn Pane.select_all(mut p: Pane) {
+    let (rows, cols) = (p.state.term.total_rows(), p.state.term.cols())
+    if rows == 0 || cols == 0 { return }
+    p.select(.Some(vt.Selection { anchor: vt.AbsPoint { abs_row: 0, col: 0 }, focus: vt.AbsPoint { abs_row: rows - 1, col: cols - 1 }, kind: .Char }))
+}
+
+/// The next cell after `q` or before it, over the ends of lines.
+fn next_cell(q: vt.AbsPoint, forward: bool, cols: u64, rows: u64) -> Option<vt.AbsPoint> {
+    let n = q
+    if forward {
+        if q.col + 1 < cols { n.col += 1 } else if q.abs_row + 1 < rows { n = vt.AbsPoint { abs_row: q.abs_row + 1, col: 0 } } else { return .None }
+    } else if q.col > 0 { n.col -= 1 } else if q.abs_row > 0 { n = vt.AbsPoint { abs_row: q.abs_row - 1, col: cols - 1 } } else { return .None }
+    .Some(n)
+}
+
+fn row_has_text(t: vt.Terminal, row: u64) -> bool {
+    for x in 0..t.cols() { if t.char_at(row, x) != 0u32 { return true } }
+    false
+}
+
+/// Where the moving end of a selection goes. `ends` are the characters that end words.
+pub fn grown(t: vt.Terminal, at: vt.AbsPoint, how: Grow, ends: str) -> vt.AbsPoint {
+    let (cols, rows, page) = (t.cols(), t.total_rows(), t.rows())
+    let q = at
+    match how {
+        .Left | .Right => {
+            // Cells that were never written are passed over.
+            let n = at
+            while next_cell(n, how == .Right, cols, rows) is .Some(m) {
+                n = m
+                if t.char_at(n.abs_row, n.col) != 0u32 && !t.is_tail(n.abs_row, n.col) { return n }
+            }
+        }
+        .Up => if q.abs_row > 0 { q.abs_row -= 1 } else { q.col = 0 }
+        .Down => {
+            for y in at.abs_row + 1..rows { if row_has_text(t, y) { q.abs_row = y; return q } }
+            q.col = cols - 1
+        }
+        .PageUp => if q.abs_row >= page { q.abs_row -= page } else { q.abs_row = 0; q.col = 0 }
+        .PageDown => return if q.abs_row + page < rows { vt.AbsPoint { abs_row: q.abs_row + page, col: q.col } } else { last_text(t, at) }
+        .Home => { q.abs_row = 0; q.col = 0 }
+        .End => return last_text(t, at)
+        .LineStart => q.col = 0
+        .LineEnd => q.col = cols - 1
+        .WordLeft | .WordRight => return word_move(t, at, how == .WordRight, codes(ends))
+    }
+    q
+}
+
+/// The end of the last line with text.
+fn last_text(t: vt.Terminal, at: vt.AbsPoint) -> vt.AbsPoint {
+    let y = t.total_rows()
+    while y > 0 { y -= 1; if row_has_text(t, y) { return vt.AbsPoint { abs_row: y, col: t.cols() - 1 } } }
+    at
+}
+
+/// The end of the next word or of the previous one, so that going forward and back again ends in the same place.
+fn word_move(t: vt.Terminal, from: vt.AbsPoint, forward: bool, ends: Vec<u32>) -> vt.AbsPoint {
+    let (cols, rows) = (t.cols(), t.total_rows())
+    let q = from
+    if forward {
+        let .Some(first) = next_cell(q, true, cols, rows) else { return from }
+        q = first
+        while parts_words(t, q, ends) { let .Some(n) = next_cell(q, true, cols, rows) else { return q }; q = n }
+        while next_cell(q, true, cols, rows) is .Some(n) && !parts_words(t, n, ends) { q = n }
+    } else {
+        while !parts_words(t, q, ends) { let .Some(n) = next_cell(q, false, cols, rows) else { return q }; q = n }
+        while parts_words(t, q, ends) { let .Some(n) = next_cell(q, false, cols, rows) else { return q }; q = n }
+    }
+    q
+}
+
+fn parts_words(t: vt.Terminal, q: vt.AbsPoint, ends: Vec<u32>) -> bool {
+    let c = t.char_at(q.abs_row, q.col)
+    c == 0u32 || ends.contains(c)
+}
+
+fn App.adjust(mut a: App, li: u64, how: Grow) {
+    let .Some(p) = a.front(li) else { return }
+    let .Some(s) = a.lives[li].win.panes[p].state.selection else { return }
+    let next = s
+    next.focus = grown(a.lives[li].win.panes[p].state.term, s.focus, how, a.cfg.word_ends)
+    a.lives[li].win.panes[p].select(.Some(next))
+    // Bring the moved end into view.
+    let past = a.lives[li].win.panes[p].state.term.scrollback_len()
+    let top = past - std.num.min(a.lives[li].win.panes[p].state.term.viewport_offset(), past)
+    let tall = a.lives[li].win.panes[p].state.term.rows()
+    if next.focus.abs_row < top { a.scroll_to_row(li, next.focus.abs_row) } else if next.focus.abs_row >= top + tall { a.scroll_to_row(li, next.focus.abs_row + 1 - tall) }
+}
+
+// Copying
+
+/// Text without the spaces at the ends of its lines.
+pub fn trim_lines(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        let n = l.len()
+        while n > 0 && l.byte(n - 1) == ' ' { n -= 1 }
+        out.push(l[0..n].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// The text of `sel` in `form`. Empty lines at the end are left out.
+fn Pane.text_of(p: Pane, sel: vt.Selection, form: Form, trim: bool) -> str {
+    if form == .Html || form == .Vt {
+        let html = p.state.term.text_in(sel, true, trim)
+        return if html == "<pre></pre>" { "" } else if form == .Vt { html_to_vt(html) } else { html }
+    }
+    let text = p.state.term.text_in(sel, false, trim)
+    let n = text.len()
+    while n > 0 && text.byte(n - 1) == '\n' { n -= 1 }
+    text[0..n].clone()
+}
+
+/// The selected text of the pane with the keys.
+fn App.selected(a: App, li: u64, form: Form, trim: bool) -> Option<str> {
+    let p = a.front(li)?
+    let sel = a.lives[li].win.panes[p].state.selection?
+    let text = a.lives[li].win.panes[p].text_of(sel, form, trim)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+fn App.copy_out(mut a: App, li: u64, form: Form) needs { ui.WindowHost, std.sys.Clock, Mac } {
+    let .Some(p) = a.front(li) else { return }
+    if a.seeking(li) {
+        if a.lives[li].win.panes[p].seek is .Some(k) && k.line.all { let _ = a.lives[li].sh.clipboard_write(k.line.text) }
+        return
+    }
+    let trim = a.cfg.trim_copies
+    let .Some(plain) = a.selected(li, .Plain, trim) else { return }
+    if form == .Html || form == .Mixed {
+        let html = a.selected(li, .Html, trim) ?? ""
+        if Mac.copy(std.bytes.of_str(if form == .Mixed { plain } else { "" }), std.bytes.of_str(html)) != 1i32 { let _ = a.lives[li].sh.clipboard_write(if form == .Html { html } else { plain }) }
+    } else { let _ = a.lives[li].sh.clipboard_write(if form == .Vt { a.selected(li, .Vt, trim) ?? plain.clone() } else { plain.clone() }) }
+    if a.cfg.clear_on_copy { a.lives[li].win.panes[p].select(.None) }
+}
+
+/// Turns the terminal library's HTML into text with ANSI colours.
+pub fn html_to_vt(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let lines: u64 = 0
+    while i < html.len() {
+        let b = html.byte(i)
+        if b == '<' {
+            let end = html.find_from(">", i) catch { NotFound => html.len() - 1 }
+            let tag = html[i..end + 1].clone()
+            i = end + 1
+            if tag.starts_with("<span") { out.push_str(style_codes(tag)) } else if tag == "</span>" { out.push_str("\u{1b}[0m") } else if tag.starts_with("<br") || (tag.starts_with("<div") && tag.contains("vt-line")) {
+                if lines > 0 || tag.starts_with("<br") { out.push_str("\r\n") }
+                lines += 1
+            }
+            continue
+        }
+        if b == '&' {
+            let end = html.find_from(";", i) catch { NotFound => i }
+            let mark = html[i..end + 1].clone()
+            // Other characters come as numbers.
+            if mark.starts_with("&#") && end > i + 2 {
+                let n = std.num.parse_u64(mark[2..mark.len() - 1]) catch { std.Malformed { .. } | std.Overflow => 0 }
+                if n > 39 && n < 0x110000 && std.text.Char.check(n.to_u32()) is .Some(c) {
+                    let one = ""
+                    std.text.push_char(mut one, c)
+                    out.push_str(one)
+                    i = end + 1
+                    continue
+                }
+            }
+            let known = match mark { "&lt;" => "<", "&gt;" => ">", "&amp;" => "&", "&quot;" => "\"", "&#39;" | "&apos;" => "'", "&nbsp;" => " ", _ => "" }
+            if !known.is_empty() { out.push_str(known); i = end + 1; continue }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn style_codes(tag: str) -> str {
+    let out = "\u{1b}[0"
+    let from = tag.find("style=\"") catch { NotFound => return "" }
+    let end = tag.find_from("\"", from + 7) catch { NotFound => return "" }
+    for rule in tag[from + 7..end].clone().split(";") {
+        let at = rule.find(":") catch { NotFound => continue }
+        let value = rule[at + 1..rule.len()].trim()
+        match rule[0..at].trim() {
+            "color" => if parse_color(value) is .Some(c) { out.push(";38;2;${c.r};${c.g};${c.b}") }
+            "background-color" => if parse_color(value) is .Some(c) { out.push(";48;2;${c.r};${c.g};${c.b}") }
+            "font-weight" => if value == "bold" { out.push(";1") }
+            "font-style" => if value == "italic" { out.push(";3") }
+            "opacity" => out.push(";2")
+            "text-decoration" | "text-decoration-line" => {
+                if value.contains("underline") { out.push(";4") }
+                if value.contains("line-through") { out.push(";9") }
+            }
+            _ => {}
+        }
+    }
+    out.push("m")
+    out
+}
+
+/// Writes a part of the terminal to a private file in the temporary folder and hands its path on.
+fn App.write_text(mut a: App, mut conns: Conns, li: u64, from: Extent, to: Handover, form: Form) needs { Desk } {
+    let .Some(p) = a.front(li) else { return }
+    let (cols, past, all) = (a.lives[li].win.panes[p].state.term.cols(), a.lives[li].win.panes[p].state.term.scrollback_len(), a.lives[li].win.panes[p].state.term.total_rows())
+    let lines = if from == .Screen { all } else { past }
+    if from != .Selection && lines == 0 { return }
+    let text = if from == .Selection { a.selected(li, form, false) ?? return } else { a.lives[li].win.panes[p].text_of(vt.Selection { anchor: vt.AbsPoint { abs_row: 0, col: 0 }, focus: vt.AbsPoint { abs_row: lines - 1, col: cols - 1 }, kind: .Char }, form, false) }
+    let folder = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let name = "bungur-${std.sys.Clock.wall().ns}-${a.id()}.${if form == .Html { "html" } else { "txt" }}"
+    let path = std.path.join(folder, name)
+    if !write_private(path, text) { a.tell(li, "The text was not saved", "Bungur can't write to $path."); return }
+    match to {
+        .Copy => { let _ = a.lives[li].sh.clipboard_write(path) }
+        .Paste => a.paste_text(li, path)
+        .Open => if !open_path(path, false) { a.tell(li, "The file did not open", path) }
+    }
+}
+
+/// Writes a new file that only this user can read (mode 600).
+pub fn write_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+        let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+        std.sys.Fs.close(move fd)?
+        done.is_ok()
+    } catch { std.sys.IoError { .. } => false }
+}
+
+// Pasting
+
+pub fn App.paste(mut a: App, li: u64) needs { ui.WindowHost, std.sys.Clock } { if a.lives[li].sh.clipboard_read() is .Some(text) { a.paste_text(li, text) } }
+
+/// Whether pasting `text` could run something: a line break where the program does not take pastes as such,
+/// or the mark that ends a paste.
+pub fn risky(text: str, bracketed: bool) -> bool { text.contains("\u{1b}[201~") || (!bracketed && text.contains("\n")) }
+
+/// Pastes `text`, after a question when it could run something.
+pub fn App.paste_text(mut a: App, li: u64, text: str) needs { std.sys.Clock } {
+    let .Some(p) = a.front(li) else { return }
+    if a.seeking(li) { a.seek_text(li, text); return }
+    if text.is_empty() || a.lives[li].win.panes[p].readonly { return }
+    if a.cfg.paste_protection && risky(text, a.lives[li].win.panes[p].state.term.modes().bracketed_paste) {
+        a.ask_clip(li, .Paste, a.lives[li].win.panes[p].id, text, "")
+    } else { a.send_paste(li, p, text) }
+}
+
+fn App.ask_clip(mut a: App, li: u64, kind: ClipKind, pane: u64, text: str, reply: str) {
+    if a.lives[li].win.modal is .None { a.lives[li].win.modal = Modal.Clip { kind, pane, text: text.clone(), reply: reply.clone() } }
+    a.lives[li].dirty = true
+}
+
+fn App.send_paste(mut a: App, li: u64, p: u64, text: str) needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    vt.encode_paste_into(text, a.lives[li].win.panes[p].state.term.modes().bracketed_paste, mut out)
+    a.typed(li, p, std.sys.Clock.now())
+    a.asked.push((li, a.lives[li].win.panes[p].id, .SendBytes(move out)))
+}
+
+/// What typing and pasting do beside sending: the view goes to the end, and a selection may go.
+fn App.typed(mut a: App, li: u64, p: u64, now: u64) {
+    if a.cfg.follow_keys { let _ = a.lives[li].win.panes[p].state.scroll_lines(-ALL_ROWS.to_i64(), now) }
+    if a.cfg.clear_on_typing { a.lives[li].win.panes[p].select(.None) }
+    a.lives[li].win.panes[p].state.note_input(now)
+    a.lives[li].win.panes[p].bell = false
+    a.lives[li].dirty = true
+}
+
+/// Finishes the question about the clipboard.
+pub fn App.clip_answer(mut a: App, mut conns: Conns, li: u64, yes: bool) needs { Desk } {
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    let .Clip { kind, pane, text, reply } = move modal else { return }
+    if !yes { return }
+    match kind {
+        .Paste => if a.lives[li].win.pane_index(pane) is .Some(p) { a.send_paste(li, p, text) }
+        .Write => a.store_clip(li, reply, text)
+        .Read => { let _ = conns.send(pane, clip_reply(reply, text)) }
+    }
+}
+
+/// The answer to an OSC 52 question about clipboard `which`.
+pub fn clip_reply(which: str, text: str) -> Vec<u8> { std.bytes.of_str("\u{1b}]52;$which;${std.enc.base64_str(std.bytes.of_str(text), .Standard)}\u{1b}\\") }
+
+/// The clipboard that a program means: the system's (`c`), or Bungur's own one of selected text (`s`, `p`).
+pub fn clip_named(which: str) -> str {
+    if which.starts_with("s") { return "s" }
+    if which.starts_with("p") { "p" } else { "c" }
+}
+
+fn App.store_clip(mut a: App, li: u64, which: str, text: str) needs { ui.WindowHost } {
+    if which == "c" { let _ = a.lives[li].sh.clipboard_write(text) } else { a.picked = text.clone() }
+}
+
+/// A program set or asked for the clipboard. `data` is base64, and `.None` is a question.
+pub fn App.program_clip(mut a: App, mut conns: Conns, li: u64, pane: u64, which: str, data: Option<std.bytes.Bytes>) needs { Desk } {
+    let name = clip_named(which)
+    match data {
+        .Some(b) => {
+            let raw = std.enc.base64_decode_vec(b.view_of(), .Standard) catch { std.Malformed { .. } => return }
+            let text = std.text.from_utf8_lossy(raw)
+            match a.cfg.clipboard_write {
+                .Allow => a.store_clip(li, name, text)
+                .Deny => {}
+                .Ask => a.ask_clip(li, .Write, pane, text, name)
+            }
+        }
+        .None => {
+            let text = if name == "c" { a.lives[li].sh.clipboard_read() ?? "" } else { a.picked.clone() }
+            match a.cfg.clipboard_read {
+                .Allow => { let _ = conns.send(pane, clip_reply(name, text)) }
+                .Deny => {}
+                .Ask => a.ask_clip(li, .Read, pane, text, name)
+            }
+        }
+    }
+}
+
+// Text size, clearing
+
+pub fn App.font_of(a: App, li: u64) -> f32 { if a.front(li) is .Some(p) { a.lives[li].win.panes[p].font_pt } else { a.cfg.font_size } }
+
+fn App.set_font(mut a: App, li: u64, size: f32) needs { ui.WindowHost } {
+    let .Some(p) = a.front(li) else { return }
+    let s = std.num.clamp(size, 1.0, 255.0)
+    a.lives[li].win.panes[p].font_pt = s
+    // Another cell size means another grid.
+    a.lives[li].win.panes[p].fitted = ui.Size { w: -1.0, h: -1.0 }
+    a.lives[li].win.panes[p].state.set_metrics(cell_size(a.lives[li].sh, a.cfg, s), s)
+    a.lives[li].dirty = true
+}
+
+/// Whether the shell in `pane` is waiting at its prompt.
+fn App.at_prompt(a: App, pane: u64) -> bool needs { Tty } {
+    for w in a.wakes { if w.pane == pane { return w.idle_group > 0i32 && Tty.tcgetpgrp(w.fd) == w.idle_group } }
+    false
+}
+
+fn App.clear(mut a: App, mut conns: Conns, li: u64) needs { Desk } {
+    let .Some(p) = a.front(li) else { return }
+    let id = a.lives[li].win.panes[p].id
+    a.lives[li].win.panes[p].state.clear_scrollback()
+    if a.at_prompt(id) && !a.lives[li].win.panes[p].readonly && !a.lives[li].win.panes[p].state.term.is_alt_screen() {
+        // Form feed makes the shell redraw its prompt at the top.
+        let _ = conns.send(id, b"\x0c")
+    } else {
+        a.lives[li].win.panes[p].state.feed_deferred(b"\x1b[H\x1b[2J", std.sys.Clock.now(), mut a.actions)
+        a.owner(li, id)
+    }
+}
+
+/// Text from a key binding, on its way to the program.
+fn App.type_in(mut a: App, mut conns: Conns, li: u64, text: str) needs { pty.PtySys, std.os.Libc } {
+    let .Some(p) = a.front(li) else { return }
+    if a.lives[li].win.panes[p].readonly { return }
+    a.scroll(li, .Bottom)
+    let _ = conns.send(a.lives[li].win.panes[p].id, std.bytes.of_str(text))
+}

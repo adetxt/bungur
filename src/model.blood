@@ -1,0 +1,250 @@
+/// The tabs and tab groups of a window, with no drawing and no shells.
+namespace bungur
+
+@derive(Copy, Eq, Show)
+pub enum TabColor { None, Blue, Purple, Pink, Red, Orange, Yellow, Green, Teal, Graphite }
+
+pub const TAB_COLORS: [TabColor; 10] = [.None, .Blue, .Purple, .Pink, .Red, .Orange, .Yellow, .Green, .Teal, .Graphite]
+
+/// The colours new groups take in turn.
+const GROUP_COLORS: [TabColor; 8] = [.Blue, .Purple, .Pink, .Red, .Orange, .Yellow, .Green, .Teal]
+
+pub fn TabColor.name(c: TabColor) -> str {
+    match c {
+        .None => "None"
+        .Blue => "Blue"
+        .Purple => "Purple"
+        .Pink => "Pink"
+        .Red => "Red"
+        .Orange => "Orange"
+        .Yellow => "Yellow"
+        .Green => "Green"
+        .Teal => "Teal"
+        .Graphite => "Graphite"
+    }
+}
+
+pub fn tab_color(name: str) -> TabColor {
+    for c in TAB_COLORS { if std.text.eq_ignore_ascii_case(c.name(), name) { return c } }
+    .None
+}
+
+pub struct Tab {
+    pub id: u64
+    pub splits: Splits
+    /// The pane that takes the keys, and that the tab's title and folder come from.
+    pub focus: u64
+    pub zoomed: bool = false
+    /// A title the user typed; empty means the shell's own.
+    pub title: str = ""
+    pub color: TabColor = .None
+    /// The tab group's id, or 0.
+    pub group: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Group { pub id: u64, pub name: str, pub color: TabColor, pub collapsed: bool = false }
+
+pub struct Tabs {
+    pub items: Vec<Tab> = []
+    pub groups: Vec<Group> = []
+    pub selected: u64 = 0
+}
+
+/// One line of the sidebar.
+@derive(Copy, Eq, Show)
+pub enum Row {
+    /// Index of the group, index of its first tab in this run, and how many tabs the run has.
+    Header { pub group: u64, pub first: u64, pub count: u64 }
+    Item { pub tab: u64 }
+}
+
+pub fn Tabs.index_of(t: Tabs, id: u64) -> Option<u64> {
+    for i in 0..t.items.len() { if t.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Tabs.group_index(t: Tabs, id: u64) -> Option<u64> {
+    for i in 0..t.groups.len() { if t.groups[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Tabs.tab_of_pane(t: Tabs, pane: u64) -> Option<u64> {
+    for i in 0..t.items.len() { if t.items[i].splits.contains(pane) { return .Some(i) } }
+    .None
+}
+
+/// Adds a tab after the selected one, or at the end, and selects it. After a grouped tab it joins the group.
+pub fn Tabs.add(mut t: Tabs, id: u64, pane: u64, at_end: bool) {
+    let tab = Tab { id, splits: Splits.single(pane), focus: pane }
+    if t.items.is_empty() || at_end {
+        t.items.push(move tab)
+        t.selected = t.items.len() - 1
+        return
+    }
+    tab.group = t.items[t.selected].group
+    let at = t.selected + 1
+    let _ = try t.items.insert(at, move tab)
+    t.selected = at
+}
+
+/// Closes tab `id`. True when it was the last one.
+pub fn Tabs.close(mut t: Tabs, id: u64) -> bool {
+    let .Some(i) = t.index_of(id) else { return t.items.is_empty() }
+    let _ = t.items.try_remove(i)
+    if i < t.selected || (t.selected > 0 && t.selected >= t.items.len()) { t.selected -= 1 }
+    t.prune()
+    t.items.is_empty()
+}
+
+pub fn Tabs.select(mut t: Tabs, i: u64) {
+    if i >= t.items.len() { return }
+    t.selected = i
+    if t.group_index(t.items[i].group) is .Some(g) { t.groups[g].collapsed = false }
+}
+
+/// Selects the tab `by` places on, wrapping round.
+pub fn Tabs.step(mut t: Tabs, by: i64) {
+    let n = t.items.len().to_i64()
+    if n == 0 { return }
+    t.select((((t.selected.to_i64() + by) % n + n) % n).to_u64())
+}
+
+/// Moves tab `id` to stand before index `before` (the tab count means last) and into `group`.
+pub fn Tabs.move_to(mut t: Tabs, id: u64, before: u64, group: u64) {
+    let .Some(from) = t.index_of(id) else { return }
+    let chosen = t.items[t.selected].id
+    let .Some(tab) = t.items.try_remove(from) else { return }
+    tab.group = if t.group_index(group) is .Some(_) { group } else { 0 }
+    let at = std.num.min(if before > from { before - 1 } else { before }, t.items.len())
+    if at == t.items.len() { t.items.push(move tab) } else { let _ = try t.items.insert(at, move tab) }
+    t.selected = t.index_of(chosen) ?? 0
+    t.prune()
+}
+
+/// The other tabs, or only those after tab `id`.
+pub fn Tabs.ids_beside(t: Tabs, id: u64, after: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = t.index_of(id) ?? return out
+    for i in 0..t.items.len() { if i > at || (i < at && !after) { out.push(t.items[i].id) } }
+    out
+}
+
+pub fn Tabs.ids_in(t: Tabs, group: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in t.items { if x.group == group { out.push(x.id) } }
+    out
+}
+
+/// How many tabs from `start` on share its group.
+pub fn Tabs.run_len(t: Tabs, start: u64) -> u64 {
+    let n: u64 = 0
+    while start + n < t.items.len() && t.items[start].group != 0 && t.items[start + n].group == t.items[start].group { n += 1 }
+    n
+}
+
+/// Moves the run of grouped tabs starting at tab `id` to stand before index `before`.
+pub fn Tabs.move_run(mut t: Tabs, id: u64, before: u64) {
+    let .Some(start) = t.index_of(id) else { return }
+    let n = t.run_len(start)
+    if n == 0 || (before >= start && before <= start + n) { return }
+    let chosen = t.items[t.selected].id
+    let moving: Vec<Tab> = []
+    for _ in 0..n { if t.items.try_remove(start) is .Some(x) { moving.push(move x) } }
+    let at = if before > start { before - n } else { before }
+    for x in move moving {
+        if at >= t.items.len() { t.items.push(move x) } else { let _ = try t.items.insert(at, move x) }
+        at += 1
+    }
+    t.selected = t.index_of(chosen) ?? 0
+}
+
+/// Takes tab `id` out, to go to another window.
+pub fn Tabs.take(mut t: Tabs, id: u64) -> Option<Tab> {
+    let .Some(i) = t.index_of(id) else { return .None }
+    let out = t.items.try_remove(i)
+    if i < t.selected || (t.selected > 0 && t.selected >= t.items.len()) { t.selected -= 1 }
+    t.prune()
+    out
+}
+
+/// Moves the selected tab `by` places, wrapping round. It keeps its group.
+pub fn Tabs.shift(mut t: Tabs, by: i64) {
+    let n = t.items.len()
+    if n < 2 { return }
+    let to = (((t.selected.to_i64() + by) % n.to_i64() + n.to_i64()) % n.to_i64()).to_u64()
+    if to == t.selected { return }
+    let id = t.items[t.selected].id
+    t.move_to(id, if to > t.selected { to + 1 } else { to }, t.items[t.selected].group)
+}
+
+/// Drops groups that have no tabs left.
+pub fn Tabs.prune(mut t: Tabs) {
+    let i: u64 = 0
+    while i < t.groups.len() {
+        let id = t.groups[i].id
+        let used = false
+        for tab in t.items { if tab.group == id { used = true } }
+        if used { i += 1 } else { let _ = t.groups.try_remove(i) }
+    }
+}
+
+pub fn Tabs.new_group(mut t: Tabs, group: u64, tab: u64) {
+    let .Some(i) = t.index_of(tab) else { return }
+    let color = GROUP_COLORS[t.groups.len() % GROUP_COLORS.len()]
+    t.groups.push(Group { id: group, name: "Group", color })
+    // Leaving the middle of another group would cut it in two, so step past its end first.
+    let end = i + 1
+    let old = t.items[i].group
+    while old != 0 && end < t.items.len() && t.items[end].group == old { end += 1 }
+    t.move_to(tab, end, group)
+}
+
+/// Puts `tab` at the end of `group`.
+pub fn Tabs.join(mut t: Tabs, tab: u64, group: u64) {
+    let last: Option<u64> = .None
+    for i in 0..t.items.len() { if t.items[i].group == group { last = .Some(i) } }
+    if last is .Some(i) { t.move_to(tab, i + 1, group) }
+}
+
+pub fn Tabs.leave(mut t: Tabs, tab: u64) {
+    let .Some(i) = t.index_of(tab) else { return }
+    let group = t.items[i].group
+    if group == 0 { return }
+    let end = i + 1
+    while end < t.items.len() && t.items[end].group == group { end += 1 }
+    t.move_to(tab, end, 0)
+}
+
+pub fn Tabs.ungroup(mut t: Tabs, group: u64) {
+    for i in 0..t.items.len() { if t.items[i].group == group { t.items[i].group = 0 } }
+    t.prune()
+}
+
+/// Renames `group`; a blank name changes nothing.
+pub fn Tabs.rename_group(mut t: Tabs, group: u64, name: str) -> bool {
+    let clean = name.trim()
+    let .Some(i) = t.group_index(group) else { return false }
+    if clean.is_empty() { return false }
+    t.groups[i].name = clean
+    true
+}
+
+/// The sidebar's lines: a header over each run of grouped tabs, and no tabs under a collapsed one.
+pub fn Tabs.rows(t: Tabs) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let i: u64 = 0
+    while i < t.items.len() {
+        let .Some(g) = t.group_index(t.items[i].group) else {
+            rows.push(Row.Item { tab: i })
+            i += 1
+            continue
+        }
+        let end = i
+        while end < t.items.len() && t.items[end].group == t.groups[g].id { end += 1 }
+        rows.push(Row.Header { group: g, first: i, count: end - i })
+        if !t.groups[g].collapsed { for k in i..end { rows.push(Row.Item { tab: k }) } }
+        i = end
+    }
+    rows
+}

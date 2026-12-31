@@ -1,0 +1,78 @@
+namespace bungur
+
+fn three() -> Tabs {
+    let t = Tabs {}
+    for id in 1..=3 { t.add(id, id * 10, true) }
+    t
+}
+
+test "drops land before, after and inside groups" {
+    let t = three()
+    t.new_group(7, 2)
+    let rows = t.rows()
+    assert rows.len() == 4
+    // Tab 1 dragged over the header: its top edge, its middle.
+    assert t.landing(Drag.Tab(1), .Some(rows[1]), 0.1, false) == .Some(Drop { before: 1 })
+    assert t.landing(Drag.Tab(1), .Some(rows[1]), 0.5, false) == .Some(Drop { before: 2, group: 7, into: true })
+    assert t.landing(Drag.Tab(1), .Some(rows[3]), 0.5, false) == .Some(Drop { before: 3, after: true })
+    assert t.landing(Drag.Tab(1), .Some(rows[0]), 0.5, false) is .None
+    assert t.landing(Drag.Tab(1), .None, 0.0, false) == .Some(Drop { before: 3 })
+    // The tab bar goes by the half that is hovered.
+    assert t.landing(Drag.Tab(1), .Some(rows[3]), 0.2, true) == .Some(Drop { before: 2 })
+    assert t.landing(Drag.Run(2), .Some(rows[3]), 0.5, false) == .Some(Drop { before: 3, after: true })
+}
+
+test "a pane is dropped on the side it is nearest to" {
+    let r = Rect { x: 0.0, y: 0.0, w: 400.0, h: 100.0 }
+    assert nearest_side(r, 20.0, 50.0) == .Left
+    assert nearest_side(r, 390.0, 50.0) == .Right
+    assert nearest_side(r, 200.0, 10.0) == .Up
+    assert nearest_side(r, 200.0, 90.0) == .Down
+}
+
+test "the picker ranks and filters" {
+    let items: Vec<Entry> = []
+    for label in ["Close Window", "New Window", "New Tab"] { items.push(Entry { label: label.clone(), msg: Msg.CloseModal }) }
+    assert rank(items, "new") == [1u64, 2].to_vec()
+    assert rank(items, "") == [0u64, 1, 2].to_vec()
+    assert rank(items, "zzz").is_empty()
+    items.push(Entry { label: "zsh", detail: "~/new", msg: Msg.CloseModal })
+    items.push(Entry { label: "vim", color: .Red, msg: Msg.CloseModal })
+    assert rank(items, "new") == [1u64, 2, 3].to_vec()
+    assert rank(items, "red") == [4u64].to_vec()
+}
+
+test "the content area gives way to the sidebar, the tab bar and nothing else" {
+    let w = Win { id: 1, tabs: three(), w: 900.0, h: 600.0, chip: (0.0, 0.0) }
+    assert w.content() == Rect { x: 220.0, y: 32.0, w: 680.0, h: 568.0 }
+    w.sidebar = false
+    assert w.content() == Rect { x: 0.0, y: 72.0, w: 900.0, h: 528.0 }
+}
+
+test "a full window draws" {
+    let w = Win { id: 1, tabs: three(), w: 900.0, h: 600.0, chip: (0.0, 0.0) }
+    w.tabs.new_group(7, 2)
+    for id in 1..=3 { w.panes.push(Pane { id: id * 10, state: termview.PaneState.new(24, 80, .Dark), font_pt: 13.0, pointer: (0.0, 0.0) }) }
+    let v = ui.View.new<Msg>(4096, 900.0, 600.0)
+    draw(w, mut v)
+    let plain = v.node_count()
+    assert plain > 20
+    w.modal = Modal.Menu { x: 890.0, y: 590.0, items: [Entry { label: "Copy", msg: Msg.CloseModal }], at: .None }
+    let u = ui.View.new<Msg>(4096, 900.0, 600.0)
+    draw(w, mut u)
+    assert u.node_count() > plain
+}
+
+test "a tab is named after its terminal, without the user and host" {
+    assert without_host("me@box:~/code") == "~/code"
+    assert without_host("me@box:/etc") == "/etc"
+    assert without_host("me@box:~") == "~"
+    assert without_host("me@box: vim") == "me@box: vim"
+    assert without_host("mail me@box:/x") == "mail me@box:/x"
+    assert without_host("vim") == "vim"
+}
+
+test "tabs move into the title bar when asked" {
+    let w = Win { id: 1, tabs: three(), w: 900.0, h: 600.0, chip: (0.0, 0.0), sidebar: false, title_tabs: true }
+    assert w.content() == Rect { x: 0.0, y: 32.0, w: 900.0, h: 568.0 }
+}

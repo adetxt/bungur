@@ -1,0 +1,506 @@
+/// Carrying out actions, clicks and menu lines.
+namespace bungur
+
+fn App.tell(mut a: App, li: u64, title: str, detail: str) {
+    a.lives[li].win.modal = Modal.Notice { title: title.clone(), detail: detail.clone() }
+    a.lives[li].dirty = true
+}
+
+fn App.ask(mut a: App, li: u64, title: str, detail: str, yes: str, no: str, move msg: Msg) {
+    // A second question does not push the first one away.
+    if a.lives[li].win.modal is .Confirm { .. } { return }
+    a.lives[li].win.modal = Modal.Confirm { title: title.clone(), detail: detail.clone(), yes: yes.clone(), no: no.clone(), msg: move msg }
+    a.lives[li].dirty = true
+}
+
+const STILL: str = "still has a running process. If you close the tab the process will be killed."
+
+/// Whether `action` can be done now. A key marked `performable` goes to the program when it can't.
+pub fn App.can(a: App, li: u64, action: Action) -> bool needs { ui.WindowHost } {
+    let picked = a.front(li) is .Some(p) && a.lives[li].win.panes[p].state.selection is .Some(_)
+    let tabs = a.lives[li].win.tabs.items.len()
+    let splits = if tabs > 0 { a.lives[li].win.tabs.items[a.lives[li].win.tabs.selected].splits.panes().len() } else { 0 }
+    match action {
+        .None => false
+        .Copy(_) => picked || a.seeking(li)
+        .Paste => a.lives[li].sh.clipboard_read() is .Some(t) && !t.is_empty()
+        .AdjustSelection(_) | .ScrollSelection | .FindSelection => picked
+        .FindNext | .FindPrevious | .EndFind => a.front(li) is .Some(p) && a.lives[li].win.panes[p].seek is .Some(_)
+        .ReopenClosed(i) => i < a.saved.closed.len()
+        .NextTab | .PreviousTab | .LastTab | .MoveTab(_) => tabs > 1
+        .GotoTab(n) => n <= tabs
+        .Focus(_) | .Resize(_, _) | .Zoom => splits > 1
+        _ => true
+    }
+}
+
+/// Does what a key, menu or palette line named.
+pub fn App.act(mut a: App, mut conns: Conns, li: u64, action: Action) needs { Desk } {
+    a.lives[li].dirty = true
+    match action {
+        .None | .Ignore | .EndSequence => return
+        .NewWindow => { let b = a.here(li, a.cfg.inherit_directory, a.cfg.inherit_font); let _ = a.new_window(mut conns, b); return }
+        .QuickTerminal => return a.toggle_quick(mut conns)
+        .Quit => {
+            let busy = false
+            for i in 0..a.lives.len() { if !a.lives[i].closed && a.busy_window(i) { busy = true } }
+            if busy { a.ask(li, "Quit Bungur?", "The terminal still has a running process. If you quit, the process will be killed.", "Terminate", "Cancel", Msg.ForceQuit) } else { a.quit = true }
+            return
+        }
+        .ReopenClosed(i) => return a.apply(mut conns, li, Msg.Reopen(i))
+        .ClearClosed => { a.saved.closed.clear(); return }
+        .OpenWorkspace => return a.open_workspace(li)
+        .Visibility => { let _ = mac_do("show-hide"); return }
+        .ReloadConfig => {
+            a.reload()
+            if !a.cfg.problems.is_empty() && !a.lives[li].closed { let text = std.text.join(a.cfg.problems, "\n"); a.tell(li, "Some settings were not used", text) }
+            return
+        }
+        .DefaultTerminal => {
+            if !mac_do("default-terminal") { a.tell(li, "The default terminal was not changed", "macOS did not accept Bungur as the default terminal.") }
+            return
+        }
+        .SecureInput => { a.saved.secure = !a.saved.secure; a.menus_at = 0; return }
+        .Help => { let _ = open_url("https://github.com/adetxt/bungur"); return }
+        _ => {}
+    }
+    // A window that is only kept for its events gets a real one in its place first.
+    let at = li
+    if a.lives[li].closed {
+        match action {
+            .NewTab | .Settings | .About | .Worktrees | .NewWorktree | .Palette | .CheckUpdates | .EditConfig => at = a.new_window(mut conns, Begin {}) ?? return
+            _ => return
+        }
+        if action == .NewTab { return }
+    }
+    a.act_window(mut conns, at, action)
+}
+
+fn App.act_window(mut a: App, mut conns: Conns, li: u64, action: Action) needs { Desk } {
+    let quick = a.lives[li].win.quick
+    match action {
+        .CloseWindow => if a.busy_window(li) { a.ask(li, "Close Window?", "All terminal sessions in this window will be terminated.", "Close", "Cancel", Msg.ForceWindow) } else { a.close_window(mut conns, li) }
+        .CloseAll => {
+            let busy = false
+            for i in 0..a.lives.len() { if !a.lives[i].closed && a.busy_window(i) { busy = true } }
+            if busy { a.ask(li, "Close All Windows?", "All terminal sessions will be terminated.", "Close All Windows", "Cancel", Msg.ForceAll) } else { a.apply(mut conns, li, Msg.ForceAll) }
+        }
+        .Palette => a.open_palette(li)
+        .Settings => if !quick { a.open_settings(li) }
+        .EditConfig => a.open_settings_file(li)
+        .About => if a.headless || !mac_do("about:$VERSION") { a.lives[li].win.modal = Modal.About }
+        .CheckUpdates => a.ask_check(li)
+        .Worktrees => if !quick { a.open_trees(li) }
+        .NewWorktree => if !quick { a.open_tree(li) }
+        .SaveWorkspace => a.save_workspace(li)
+        .ToggleSidebar => if a.cfg.title_style != .Tabs {
+            a.saved.sidebar = !a.lives[li].win.sidebar
+            a.share_sidebar()
+        }
+        .Fullscreen => { let _ = ui.WindowHost.toggle_fullscreen(a.lives[li].sh.host_handle()) }
+        .Maximize => { let _ = mac_do("zoom") }
+        .FloatOnTop => {
+            a.lives[li].win.on_top = !a.lives[li].win.on_top
+            let _ = a.lives[li].sh.set_window_level(if a.lives[li].win.on_top { .Floating } else { .Normal })
+        }
+        .GotoWindow(next) => { let _ = mac_do(if next { "next-window" } else { "previous-window" }) }
+        .ResetSize => {
+            let (w, h) = a.usual_size(li)
+            a.size_window(li, w, h)
+        }
+        .DefaultSize => { a.saved.first_w = a.lives[li].win.w.to_f64(); a.saved.first_h = a.lives[li].win.h.to_f64() }
+        .PushKeys { table, once } => a.keys.tables.push((table.clone(), once))
+        .PopKeys => { let _ = try a.keys.tables.pop() }
+        .ClearKeys => a.keys.tables.clear()
+        _ => if !a.lives[li].win.tabs.items.is_empty() { if quick && (action is .NewTab || action is .TabToWindow || action is .RenameTab || action is .NewGroup) { return }; a.act_tab(mut conns, li, action) }
+    }
+}
+
+/// Gives every window the saved sidebar state.
+fn App.share_sidebar(mut a: App) {
+    for i in 0..a.lives.len() {
+        if a.lives[i].win.quick || a.cfg.title_style == .Tabs { continue }
+        a.lives[i].win.sidebar = a.saved.sidebar
+        a.lives[i].win.sidebar_w = std.num.clamp(a.saved.sidebar_width.to_f32(), SIDEBAR_MIN, SIDEBAR_MAX)
+        a.lives[i].dirty = true
+    }
+}
+
+fn App.act_tab(mut a: App, mut conns: Conns, li: u64, action: Action) needs { Desk } {
+    let sel = a.lives[li].win.tabs.selected
+    let tab = a.lives[li].win.tabs.items[sel].id
+    let focus = a.lives[li].win.focused()
+    let count = a.lives[li].win.tabs.items.len()
+    let front = a.front(li)
+    match action {
+        .NewTab => { let b = a.here(li, true, false); a.new_tab(mut conns, li, b) }
+        .CloseSurface => a.close_pane(mut conns, li, focus)
+        .CloseTab => a.apply(mut conns, li, Msg.CloseTabId(tab))
+        .CloseOthers => a.apply(mut conns, li, Msg.CloseOthersOf(tab))
+        .CloseRight => a.apply(mut conns, li, Msg.CloseRightOf(tab))
+        .NextTab => { a.lives[li].win.tabs.step(1); a.refocus(li) }
+        .PreviousTab => { a.lives[li].win.tabs.step(-1); a.refocus(li) }
+        .LastTab => { a.lives[li].win.tabs.select(count - 1); a.refocus(li) }
+        .GotoTab(n) => { a.lives[li].win.tabs.select(n - 1); a.refocus(li) }
+        .MoveTab(by) => a.lives[li].win.tabs.shift(by)
+        .TabToWindow => a.apply(mut conns, li, Msg.TabToWindow(tab))
+        .NewSplit(dir) => { let b = a.here(li, true, true); let _ = a.split(mut conns, li, focus, dir, b) }
+        .Focus(to) => {
+            let next: Option<u64> = match to {
+                .Side(dir) => {
+                    let panes: Vec<Placed> = []
+                    let lines: Vec<Divider> = []
+                    a.lives[li].win.tabs.items[sel].splits.layout(a.lives[li].win.content(), mut panes, mut lines)
+                    neighbor(panes, focus, dir)
+                }
+                _ => {
+                    let all = a.lives[li].win.tabs.items[sel].splits.panes()
+                    let at: u64 = 0
+                    for i in 0..all.len() { if all[i] == focus { at = i } }
+                    .Some(all[(at + (if to == .Next { 1 } else { all.len() - 1 })) % all.len()])
+                }
+            }
+            if next is .Some(id) && id != focus {
+                if !a.cfg.keep_zoom { a.lives[li].win.tabs.items[sel].zoomed = false }
+                a.focus_pane(li, id)
+            }
+        }
+        .Resize(dir, by) => { let area = a.lives[li].win.content(); let _ = a.lives[li].win.tabs.items[sel].splits.nudge(focus, dir, by.to_f32(), area) }
+        .Equalize => a.lives[li].win.tabs.items[sel].splits.equalize()
+        .Zoom => if a.lives[li].win.tabs.items[sel].splits.panes().len() > 1 { a.lives[li].win.tabs.items[sel].zoomed = !a.lives[li].win.tabs.items[sel].zoomed }
+        .Copy(form) => a.copy_out(li, form)
+        .Paste => a.paste(li)
+        .PasteSelection => a.paste_picked(li)
+        .CopyUrl => if front is .Some(p) && a.lives[li].win.panes[p].link is .Some(l) { let _ = a.lives[li].sh.clipboard_write(l.text) }
+        .SelectAll => if a.seeking(li) { a.edit_seek(li) { mut line => line.all = !line.text.is_empty() } } else if front is .Some(p) { a.lives[li].win.panes[p].select_all() }
+        .AdjustSelection(how) => a.adjust(li, how)
+        .Find => a.start_seek(li, .None)
+        .FindText(t) => a.start_seek(li, .Some(t.clone()))
+        .FindSelection => if a.selected(li, .Plain, true) is .Some(t) { a.start_seek(li, .Some(t)) }
+        .EndFind => if front is .Some(p) { a.end_seek(li, p) }
+        .FindNext => if front is .Some(p) { a.seek_step(li, p, true) }
+        .FindPrevious => if front is .Some(p) { a.seek_step(li, p, false) }
+        .FontBy(by) => { let s = a.font_of(li); a.set_font(li, s + by) }
+        .FontSet(s) => a.set_font(li, s)
+        .FontReset => a.set_font(li, a.cfg.font_size)
+        .Clear => a.clear(mut conns, li)
+        .Reset => if front is .Some(p) {
+            a.lives[li].win.panes[p].state.term.reset()
+            a.lives[li].win.panes[p].state.snap_dirty = true
+        }
+        .ScrollTop => a.scroll(li, .Top)
+        .ScrollBottom => a.scroll(li, .Bottom)
+        .ScrollPages(n) => if front is .Some(p) { a.scroll(li, vt.ScrollTarget.Delta(std.f32.round(-n * a.lives[li].win.panes[p].state.term.rows().to_f32()).to_i64())) }
+        .ScrollLines(n) => a.scroll(li, vt.ScrollTarget.Delta(-n))
+        .ScrollRow(n) => a.scroll_to_row(li, n)
+        .ScrollSelection => if front is .Some(p) && a.lives[li].win.panes[p].state.selection is .Some(s) { a.scroll_to_row(li, s.ordered().0.abs_row) }
+        .JumpPrompt(by) => a.with_focus(li, .JumpPrompt(by))
+        .WriteText(from, to, form) => a.write_text(mut conns, li, from, to, form)
+        .Readonly => if front is .Some(p) { a.lives[li].win.panes[p].readonly = !a.lives[li].win.panes[p].readonly }
+        .MouseReporting => if front is .Some(p) { a.lives[li].win.panes[p].mouse_off = !a.lives[li].win.panes[p].mouse_off }
+        .RenameTab => a.apply(mut conns, li, Msg.AskTabTitle(tab))
+        .SetTabTitle(t) => a.lives[li].win.tabs.items[sel].title = t.clone()
+        .RenamePane => if front is .Some(p) { let now = a.lives[li].win.panes[p].label.clone(); a.prompt(li, "Change Terminal Title", now, Ask.PaneTitle(focus)) }
+        .SetPaneTitle(t) => if front is .Some(p) { a.lives[li].win.panes[p].label = t.clone() }
+        .NewGroup => a.apply(mut conns, li, Msg.Group(tab))
+        .LeaveGroup => a.lives[li].win.tabs.leave(tab)
+        .SetTabColor(c) => a.lives[li].win.tabs.items[sel].color = c
+        .CopyTitle => { let t = a.lives[li].win.title(); let _ = a.lives[li].sh.clipboard_write(t) }
+        .CopyPath => { let d = a.checkout(li); let _ = a.lives[li].sh.clipboard_write(d) }
+        .RevealFolder => { let d = a.here_always(li); if !open_path(d, false) { a.tell(li, "The folder did not open", d) } }
+        .SendText(s) => a.type_in(mut conns, li, s)
+        _ => {}
+    }
+}
+
+/// Splits `pane` and gives the new pane, which gets the keys.
+pub fn App.split(mut a: App, mut conns: Conns, li: u64, pane: u64, dir: Dir, begin: Begin) -> u64 needs { Desk } {
+    let id = a.new_pane(mut conns, li, begin)
+    if a.lives[li].win.tabs.tab_of_pane(pane) is .Some(t) {
+        let _ = a.lives[li].win.tabs.items[t].splits.insert(pane, id, dir)
+        a.lives[li].win.tabs.items[t].zoomed = false
+        a.lives[li].win.tabs.items[t].focus = id
+    }
+    a.refocus(li)
+    id
+}
+
+/// Opens a file or folder in its usual app; `text` asks for the text editor.
+fn open_path(path: str, text: bool) -> bool needs { std.sys.Process } {
+    let mac = termview.HostPlatform.current() == .MacOs
+    let cmd = std.sys.command(if mac { "/usr/bin/open" } else { "/usr/bin/xdg-open" })
+    if text && mac { cmd.args.push("-t") }
+    cmd.args.push(path.clone())
+    cmd.timeout_ns = 10_000_000_000
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    done.is_some()
+}
+
+fn App.open_settings_file(mut a: App, li: u64) needs { std.sys.Fs, std.sys.Process } {
+    let path = a.settings_path()
+    if !exists(path) { let _ = write_file(path, "# Bungur settings, one per line: key = value\n# Save, then press Cmd+Shift+Comma to apply.\n") }
+    if !open_path(path, true) { a.tell(li, "The settings file did not open", path) }
+}
+
+/// Looks for an update because the user asked, and says so when that is not possible.
+pub fn App.ask_check(mut a: App, li: u64) {
+    if !a.online { a.tell(li, "Updates are not available", "This copy of Bungur does not use the network."); return }
+    a.start_check(false)
+}
+
+/// Carries out a click or a chosen line.
+pub fn App.apply(mut a: App, mut conns: Conns, li: u64, move msg: Msg) needs { Desk } {
+    if a.lives[li].closed { if move msg is .Reopen(i) { a.reopen(mut conns, i) }; return }
+    a.lives[li].dirty = true
+    match move msg {
+        .Do(action) => a.act(mut conns, li, action)
+        .TabPress { tab, drag } => a.drag_tab(li, Drag.Tab(tab), 0, drag)
+        .GroupPress { group, first, drag } => a.drag_tab(li, Drag.Run(first), group, drag)
+        .CloseTabId(id) => if a.lives[li].win.tabs.index_of(id) is .Some(t) {
+            if a.busy_tab(li, t) { a.ask(li, "Close Tab?", "The terminal $STILL", "Close", "Cancel", Msg.ForceTabs([id])) } else { a.close_tab(mut conns, li, id) }
+        }
+        .CloseOthersOf(id) => { let ids = a.lives[li].win.tabs.ids_beside(id, false); a.close_where(mut conns, li, move ids, "Close Other Tabs?", "At least one other tab $STILL") }
+        .CloseRightOf(id) => { let ids = a.lives[li].win.tabs.ids_beside(id, true); a.close_where(mut conns, li, move ids, "Close Tabs on the Right?", "At least one tab to the right $STILL") }
+        .ForceTabs(ids) => for id in ids { if !a.lives[li].closed { a.close_tab(mut conns, li, id) } }
+        .ForcePane(id) => a.close_pane(mut conns, li, id)
+        .ForceWindow => a.close_window(mut conns, li)
+        .ForceAll => for i in 0..a.lives.len() { if !a.lives[i].closed && !a.lives[i].win.quick { a.close_window(mut conns, i) } }
+        .ForceQuit => a.quit = true
+        .TabToWindow(id) => a.move_out(mut conns, li, id)
+        .TabMenu(id) => a.tab_menu(li, id)
+        .GroupMenu(id) => a.group_menu(li, id)
+        .ColorTab { tab, color } => if a.lives[li].win.tabs.index_of(tab) is .Some(t) { a.lives[li].win.tabs.items[t].color = color }
+        .ColorGroup { group, color } => if a.lives[li].win.tabs.group_index(group) is .Some(g) { a.lives[li].win.tabs.groups[g].color = color }
+        .Join { tab, group } => a.lives[li].win.tabs.join(tab, group)
+        .Leave(id) => a.lives[li].win.tabs.leave(id)
+        .Group(id) => {
+            let g = a.id()
+            a.lives[li].win.tabs.new_group(g, id)
+            a.apply(mut conns, li, Msg.AskGroupName(g))
+        }
+        .Collapse(id) => if a.lives[li].win.tabs.group_index(id) is .Some(g) { a.lives[li].win.tabs.groups[g].collapsed = !a.lives[li].win.tabs.groups[g].collapsed }
+        .Ungroup(id) => a.lives[li].win.tabs.ungroup(id)
+        .CloseGroup(id) => { let ids = a.lives[li].win.tabs.ids_in(id); a.close_where(mut conns, li, move ids, "Close Group?", "At least one tab in this group has a running process. Closing the group will terminate its sessions.") }
+        .AskTabTitle(id) => if a.lives[li].win.tabs.index_of(id) is .Some(t) { let now = a.lives[li].win.tab_title(t); a.prompt(li, "Change Tab Title", now, Ask.TabTitle(id)) }
+        .AskGroupName(id) => if a.lives[li].win.tabs.group_index(id) is .Some(g) {
+            // The name shows in the header, so the header must be in sight.
+            let line = Line.of(a.lives[li].win.tabs.groups[g].name)
+            line.all = true
+            a.lives[li].win.modal = Modal.Rename { group: id, line }
+        }
+        .ThemeList => {
+            let items: Vec<Entry> = []
+            for n in theme_names(a.pack) { items.push(Entry { label: n.clone(), msg: Msg.SetTheme(n.clone()), on: n == a.cfg.theme }) }
+            a.open_picker(li, "Choose a theme", items)
+        }
+        .SetTheme(name) => if a.write_setting("theme", .Some(name)) is .Some(e) { a.tell(li, "The theme was not saved", e) }
+        .WorktreeOpen(path) => a.new_tab(mut conns, li, Begin { cwd: path })
+        .Reopen(i) => a.reopen(mut conns, i)
+        .CloseModal => a.dismiss(li)
+        .Stay => {}
+        .Submit => a.submit(li)
+        .SeekStep { pane, older } => if a.lives[li].win.pane_index(pane) is .Some(p) { a.seek_step(li, p, older) }
+        .SeekEnd(pane) => if a.lives[li].win.pane_index(pane) is .Some(p) { a.end_seek(li, p) }
+        .ClipAnswer(yes) => a.clip_answer(mut conns, li, yes)
+        .Confirmed => {
+            let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+            if move modal is .Confirm { msg: next, .. } { a.apply(mut conns, li, next) }
+        }
+        .PickAt(i) => a.pick(mut conns, li, i)
+        .RunFile { path, window } => {
+            let begin = Begin { cwd: std.path.parent(path) catch { NotFound => "/" }, input: "${shell_quoted(path)}; exit\n" }
+            if window { let _ = a.new_window(mut conns, begin) } else { a.new_tab(mut conns, li, begin) }
+        }
+        .TreeForm(step) => a.step_tree(li, step)
+        .TreeList(step) => a.step_trees(mut conns, li, step)
+        .Settings(knob) => a.turn_knob(li, knob)
+        other => a.apply_shared(li, other)
+    }
+}
+
+/// The messages about links, the open-with button, quota and updates.
+fn App.apply_shared(mut a: App, li: u64, move msg: Msg) needs { Desk } {
+    match move msg {
+        .OpenUrl(url) => if !open_url(url) { a.tell(li, "The link did not open", url) }
+        .PlusMenu => {
+            let items: Vec<Entry> = [
+                Entry { label: "New Tab", hint: a.key_for(.NewTab), msg: Msg.Do(.NewTab) }
+                Entry { label: "New Worktree…", msg: Msg.Do(.NewWorktree), gap: true }
+                Entry { label: "Manage Worktrees…", msg: Msg.Do(.Worktrees) }
+            ]
+            a.menu_under(li, plus_id(a.lives[li].win), items)
+        }
+        .AppMenu => {
+            // Applications may have come or gone since the start.
+            a.shared.apps = folder_apps(a.checkout(li))
+            let items: Vec<Entry> = []
+            let now = if a.shared.opener is .Some(o) { o.path } else { "" }
+            for x in a.shared.apps { items.push(Entry { label: x.name.clone(), icon: x.path.clone(), msg: Msg.OpenIn { path: x.path.clone(), keep: true }, on: x.path == now }) }
+            items.push(Entry { label: "Other Application…", msg: Msg.OtherApp, gap: !items.is_empty() })
+            items.push(Entry { label: "Copy Path", msg: Msg.Do(.CopyPath), gap: true })
+            a.menu_under(li, ui.key("window").child("title").child("trail").child("opener"), items)
+        }
+        .OpenHere => match a.shared.opener {
+            .Some(o) => a.open_in(li, o.path)
+            .None => a.apply_shared(li, Msg.OtherApp)
+        }
+        .OpenIn { path, keep } => {
+            if keep { a.saved.opener = path.clone(); a.stale = true }
+            a.open_in(li, path)
+        }
+        .OtherApp => {
+            let folder = if on_mac() { "/Applications" } else { "/usr/share/applications" }
+            a.ask_path(.App, "Choose an application to open this folder.", "Choose", folder, .OpenWith(a.lives[li].win.id))
+        }
+        .ShowQuota(p) => {
+            a.lives[li].win.modal = Modal.Quota(p)
+            a.refresh_quota(p, false, false)
+        }
+        .AskQuota { provider, allowed } => a.refresh_quota(provider, allowed, true)
+        .ShowUpdate => if a.shared.update is .UpToDate { .. } { a.shared.update = .Idle; a.stale = true } else { a.lives[li].win.modal = Modal.Update }
+        .InstallUpdate => {
+            a.lives[li].win.modal = .None
+            a.start_update()
+        }
+        .DropUpdate => {
+            a.shared.update = .Idle
+            a.lives[li].win.modal = .None
+            a.stale = true
+        }
+        .Restart => a.restart(li)
+        _ => {}
+    }
+}
+
+fn App.refresh_quota(mut a: App, p: Provider, allowed: bool, forced: bool) needs { std.sys.Clock } {
+    if !a.online { return }
+    let wall = std.sys.Clock.wall().ns / 1_000_000_000i64
+    for i in 0..a.shared.meters.len() { if a.shared.meters[i].provider == p { a.measure(i, wall, allowed, forced) } }
+}
+
+fn App.open_in(mut a: App, li: u64, app: str) needs { std.sys.Process, std.sys.Fs } {
+    let folder = a.checkout(li)
+    if open_with(app, folder) is .Some(why) { a.tell(li, "Couldn’t Open Folder", if why.is_empty() { "$folder could not be opened in ${base_name(app)}." } else { why }) }
+}
+
+/// Ends the app and starts the new version in its place.
+fn App.restart(mut a: App, li: u64) needs { Desk } {
+    let .Ready { staged, .. } = a.shared.update else { return }
+    let .Some(bundle) = running_bundle() else { return }
+    if start_swap(std.sys.Process.pid(), bundle, staged, "") { a.quit = true } else { a.tell(li, "The update was not installed", "Bungur could not start the installer.") }
+}
+
+
+
+pub fn shell_quoted(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
+
+fn App.reopen(mut a: App, mut conns: Conns, i: u64) needs { Desk } { if i < a.saved.closed.len() && a.saved.closed.try_remove(i) is .Some(w) { a.restore(mut conns, w) } }
+
+/// Closes the tabs `ids`, after one question when any is busy.
+fn App.close_where(mut a: App, mut conns: Conns, li: u64, move ids: Vec<u64>, title: str, detail: str) needs { Desk } {
+    let busy = false
+    for i in 0..a.lives[li].win.tabs.items.len() { if ids.contains(a.lives[li].win.tabs.items[i].id) && a.busy_tab(li, i) { busy = true } }
+    if ids.is_empty() { return }
+    let every = ids.len() == a.lives[li].win.tabs.items.len()
+    if busy { a.ask(li, if every { "Close Window?" } else { title }, if every { "All terminal sessions in this window will be terminated." } else { detail }, "Close", "Cancel", Msg.ForceTabs(ids)) } else { a.apply(mut conns, li, Msg.ForceTabs(ids)) }
+}
+
+/// Moves tab `id` with its running shells to a window of its own.
+fn App.move_out(mut a: App, mut conns: Conns, li: u64, id: u64) needs { Desk } {
+    if a.lives[li].win.tabs.items.len() < 2 { return }
+    let .Some(to) = a.open_window(a.lives[li].win.w, a.lives[li].win.h, false) else { return }
+    let .Some(tab) = a.lives[li].win.tabs.take(id) else { return }
+    tab.group = 0
+    for p in tab.splits.panes() {
+        let .Some(i) = a.lives[li].win.pane_index(p) else { continue }
+        // Pictures live in the window that drew them; the new one uploads its own.
+        a.lives[li].win.panes[i].state.release_gpu_media(mut a.lives[li].sh)
+        let .Some(pane) = a.lives[li].win.panes.try_remove(i) else { continue }
+        a.lives[to].win.panes.push(move pane)
+        for w in 0..a.wakes.len() {
+            if a.wakes[w].pane != p { continue }
+            a.wakes[w].wake.close()
+            if a.lives[to].sh.watch_fd(a.wakes[w].fd, EV_SHELL) is .Some(fresh) { a.wakes[w].wake = move fresh }
+            a.wakes[w].fired = true
+        }
+    }
+    a.cascade(li, to)
+    a.lives[to].win.tabs.items.push(move tab)
+    a.refocus(li)
+    a.refocus(to)
+}
+
+// Dragging
+
+/// Follows a press on a tab or a group header: a click selects or folds, a longer way moves.
+fn App.drag_tab(mut a: App, li: u64, what: Drag, group: u64, drag: ui.DragEvent) needs { std.sys.Clock } {
+    match drag.kind {
+        .Start => {
+            a.unhover(li)
+            if a.lives[li].win.modal is .Rename { .. } { a.submit(li) }
+            let row = a.lives[li].win.tabs.rows()
+            for r in row {
+                let same = match (what, r) { (.Tab(id), .Item { tab }) => a.lives[li].win.tabs.items[tab].id == id, (.Run(id), .Header { first, .. }) => a.lives[li].win.tabs.items[first].id == id, _ => false }
+                if same && a.lives[li].scene.rect_of(row_id(a.lives[li].win, r)) is .Some(b) { a.lives[li].lifted = (b.x, b.y) }
+            }
+        }
+        .Move => {
+            let far = std.num.max(std.f32.abs(drag.dx), std.f32.abs(drag.dy)) > 6.0
+            if !far && a.lives[li].win.dragging is .None { return }
+            a.lives[li].win.dragging = .Some(what)
+            a.lives[li].win.chip = (a.lives[li].lifted.0 + drag.dx, a.lives[li].lifted.1 + drag.dy)
+            a.lives[li].win.drop = a.landing(li, what)
+        }
+        .End => {
+            let was = a.lives[li].win.dragging
+            if was is .None && what is .Tab(id) && a.lives[li].win.tabs.index_of(id) is .Some(t) { a.lives[li].win.tabs.select(t); a.refocus(li) }
+            if was is .None && what is .Run(_) && a.lives[li].win.tabs.group_index(group) is .Some(g) { a.lives[li].win.tabs.groups[g].collapsed = !a.lives[li].win.tabs.groups[g].collapsed }
+            if was is .Some(_) && a.lives[li].win.drop is .Some(d) {
+                match what {
+                    .Tab(id) => a.lives[li].win.tabs.move_to(id, d.drop.before, d.drop.group)
+                    .Run(id) => a.lives[li].win.tabs.move_run(id, d.drop.before)
+                }
+            }
+            a.lives[li].win.dragging = .None
+            a.lives[li].win.drop = .None
+        }
+        .Cancel => {
+            a.lives[li].win.dragging = .None
+            a.lives[li].win.drop = .None
+        }
+    }
+}
+
+fn plain_rect(r: ui.Rect) -> Rect { Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+
+/// Where the dragged tab or group would land with the pointer where it is.
+fn App.landing(a: App, li: u64, what: Drag) -> Option<Landing> {
+    let across = a.lives[li].win.side() <= 0.0
+    let (x, y) = (a.lives[li].win.mouse_x, a.lives[li].win.mouse_y)
+    let .Some(list) = a.lives[li].scene.rect_of(list_id(a.lives[li].win)) else { return .None }
+    if across && (y < list.y || y > list.bottom()) { return .None }
+    if !across && (x < list.x || x > list.right() || y < list.y) { return .None }
+    let last: Option<Rect> = .None
+    for r in a.lives[li].win.tabs.rows() {
+        let .Some(b) = a.lives[li].scene.rect_of(row_id(a.lives[li].win, r)) else { continue }
+        last = .Some(plain_rect(b))
+        let hit = if across { x >= b.x && x < b.right() + 3.0 } else { y >= b.y && y < b.bottom() + 2.0 }
+        if !hit { continue }
+        let share = if across { (x - b.x) / std.num.max(b.w, 1.0) } else { (y - b.y) / std.num.max(b.h, 1.0) }
+        let drop = a.lives[li].win.tabs.landing(what, .Some(r), share, across)?
+        return .Some(Landing { drop, over: plain_rect(b), row: .Some(r) })
+    }
+    let drop = a.lives[li].win.tabs.landing(what, .None, 0.0, across)?
+    drop.after = true
+    .Some(Landing { drop, over: last ?? plain_rect(list) })
+}
+
+// Workspaces
+
+/// Saves window `li` to a file the user picks.
+fn App.save_workspace(mut a: App, li: u64) needs { Desk } {
+    a.note_places()
+    a.ask_path(.SaveAs("Workspace.bungurworkspace"), "Save Workspace", "Save", a.paths.home, .SaveTo { win: a.lives[li].win.id, text: std.json.encode(save_window(a.lives[li].win)) })
+}
+
+fn App.open_workspace(mut a: App, li: u64) needs { Desk } { a.ask_path(.File, "Open Workspace", "Open", a.paths.home, .OpenFrom(a.lives[li].win.id)) }

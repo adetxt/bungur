@@ -1,0 +1,103 @@
+/// The live shells: one pseudo-terminal per pane, keyed by pane id.
+namespace bungur
+
+/// One pane's shell process. Linear: `Conns.close_one` or `Conns.close_all` must consume it.
+pub struct Conn {
+    pub pane: u64
+    pub session: termview.LocalSession
+}
+
+/// Every live shell of the app.
+pub struct Conns { priv items: Vec<Conn> }
+
+pub fn Conns.new() -> Conns { Conns { items: Vec.new_linear<Conn>() } }
+
+pub fn Conns.index_of(c: Conns, pane: u64) -> Option<u64> {
+    for i in 0..c.items.len_linear() {
+        if c.items[i].pane == pane { return .Some(i) }
+    }
+    .None
+}
+
+/// Starts `program` for `pane`. A spawn failure is returned as its message, for the pane to show.
+pub fn Conns.spawn(
+    mut c: Conns, pane: u64, program: str, args: [str], cwd: str, size: vt.GridSize, env: [(str, str)], unset: [str] = [],
+) -> Option<str> needs { pty.PtySys, std.os.Libc } {
+    try {
+        let session = termview.LocalSession.spawn_with_env(program, args, cwd, size, env, .None, unset.to_vec())?
+        c.items.push_linear(Conn { pane, session: move session })
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind.message())
+    }
+}
+
+@derive(Copy)
+pub enum Pulse { Quiet, Data, Ended }
+
+/// Output in one turn that counts as a flood.
+const FLOOD: u64 = 1000
+
+/// Reads what `pane`'s shell has written into `out`, up to `max` bytes.
+pub fn Conns.read(mut c: Conns, pane: u64, mut out: std.bytes.Bytes, max: u64, until: u64) -> Pulse needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let .Some(i) = c.index_of(pane) else { return .Quiet }
+    let start = out.len()
+    while out.len() - start < max {
+        let r = try { c.items[i].session.poll_read(mut out)? } catch { std.sys.IoError { .. } => termview.PollRead.Eof }
+        match r {
+            .Ready(_) => {}
+            // macOS hands over about 1 KB at a time. A shell that is writing a lot gets a moment to
+            // write more, so that a frame is not drawn for every kilobyte.
+            .Pending => if out.len() - start < FLOOD || std.sys.Clock.now() >= until || !c.items[i].session.wait_readable(1i32) { break }
+            .Eof => return if out.len() > start { .Data } else { .Ended }
+        }
+    }
+    if out.len() > start { .Data } else { .Quiet }
+}
+
+/// Queues `data` for `pane`'s shell; false when the queue is full or the shell is gone.
+pub fn Conns.send(mut c: Conns, pane: u64, data: [u8]) -> bool needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = c.index_of(pane) else { return false }
+    (try c.items[i].session.send(data)).is_ok()
+}
+
+/// Writes queued input that the shell can take now. True while some is still waiting.
+pub fn Conns.flush(mut c: Conns) -> bool needs { pty.PtySys, std.os.Libc } {
+    let waiting = false
+    for i in 0..c.items.len_linear() {
+        if c.items[i].session.has_pending_tx() {
+            try { let _ = c.items[i].session.flush_tx()? } catch { std.sys.IoError { .. } => c.items[i].session.clear_tx() }
+            if c.items[i].session.has_pending_tx() { waiting = true }
+        }
+    }
+    waiting
+}
+
+pub fn Conns.resize(c: Conns, pane: u64, size: vt.GridSize, pixels: Option<vt.PixelSize>) needs { pty.PtySys } {
+    let .Some(i) = c.index_of(pane) else { return }
+    // A shell that has just exited can't be resized; its end is noticed by the next read.
+    let _ = try c.items[i].session.resize(size, pixels)
+}
+
+
+/// The descriptor to watch for output.
+pub fn Conns.fd(c: Conns, pane: u64) -> i32 {
+    let .Some(i) = c.index_of(pane) else { return -1i32 }
+    c.items[i].session.wait_handle().as_raw_fd() ?? -1i32
+}
+
+/// Ends `pane`'s shell and gives its exit status.
+pub fn Conns.close_one(mut c: Conns, pane: u64) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = c.index_of(pane) else { return .Unknown }
+    let .Some(conn) = c.items.try_remove(i) else { return .Unknown }
+    let Conn { session, .. } = move conn
+    if session.is_eof() { session.close() } else { session.kill_and_close() }
+}
+
+pub fn Conns.close_all(move c: Conns) needs { pty.PtySys, std.os.Libc } {
+    let Conns { items } = move c
+    Vec.drain_with(move items) { move x =>
+        let Conn { session, .. } = move x
+        let _ = session.kill_and_close()
+    }
+}

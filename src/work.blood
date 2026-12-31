@@ -1,0 +1,87 @@
+/// Slow things done away from the windows: git, GitHub, quota and updates. The app posts a `Job`, a worker
+/// does it, and the app picks the `Done` up on a later turn.
+namespace bungur
+
+pub enum Job {
+    Status { folder: str }
+    Pull { root: str, branch: str, quiet_until: i64 }
+    Picture { owner: str }
+    Quota { provider: Provider, home: str, allowed: bool }
+    Check
+    Fetch { release: Release, folder: str, bundle: str }
+    /// The repository `folder` is in.
+    Repo { folder: str }
+    /// Every repository that terminals are in, and those with worktrees under `root`.
+    Repos { folders: Vec<str>, root: str }
+    AddTree { folder: str, root: str, name: str, branch: str, fresh: bool }
+    DropTree { repo: str, path: str }
+    Prune { repo: str }
+    /// The user is to pick a path.
+    Pick { what: Pick, title: str, button: str, from: str, after: After }
+}
+
+pub enum Done {
+    /// A request from the control socket.
+    Asked { line: str }
+    Status { folder: str, found: Result<Option<GitStatus>, str> }
+    Pull { root: str, branch: str, looked: Looked }
+    Picture { owner: str, data: Option<Vec<u8>> }
+    Quota { provider: Provider, found: Result<Quota, Snag> }
+    Check { found: Result<Option<Release>, str> }
+    /// The package is here and its checksum held.
+    /// How much of unpacking an update is done, in percent.
+    Prepared(u64)
+    Staged { version: str, found: Result<str, str> }
+    Repo { found: Result<Repo, str> }
+    Repos { found: Vec<Repo> }
+    Picked { after: After, path: Option<str> }
+    TreeMade { made: Result<str, str> }
+    /// A worktree was removed or pruned: the repository as it is now.
+    TreeDone { found: Result<Repo, str> }
+}
+
+/// Takes jobs until the app closes the channel.
+pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, around: Around) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Waker, Linux } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed => return }
+        let answer = perform(job, done, around)
+        if done.send(move answer).is_err() { return }
+        Waker.wake()
+    }
+}
+
+fn perform(job: Job, done: std.sync.Channel<Done>, around: Around) -> Done needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Waker, Linux } {
+    match job {
+        .Status { folder } => .Status { folder: folder.clone(), found: read_status(folder) }
+        .Pull { root, branch, quiet_until } => .Pull { root: root.clone(), branch: branch.clone(), looked: look_up_pull(root, branch, quiet_until, around) }
+        .Picture { owner } => .Picture { owner: owner.clone(), data: owner_picture(owner) }
+        .Quota { provider, home, allowed } => .Quota { provider, found: read_quota(provider, home, allowed, around) }
+        .Repo { folder } => .Repo { found: load_repo(folder) }
+        .Repos { folders, root } => .Repos { found: load_repos(folders, root) }
+        .AddTree { folder, root, name, branch, fresh } => .TreeMade { made: add_tree(folder, root, name, branch, fresh) }
+        .DropTree { repo, path } => .TreeDone { found: match drop_tree(repo, path) { .Ok(_) => load_repo(repo), .Err(e) => .Err(e) } }
+        .Prune { repo } => .TreeDone { found: match git(repo, ["worktree", "prune"]) { .Ok(_) => load_repo(repo), .Err(e) => .Err(e) } }
+        .Pick { what, title, button, from, after } => .Picked { after: after.clone(), path: linux_pick(what, title, button, from) }
+        .Check => .Check { found: check_release(VERSION) }
+        .Fetch { release, folder, bundle } => {
+            let version = release.version.clone()
+            match download(release, folder) {
+                .Err(why) => .Staged { version, found: .Err(why) }
+                .Ok(package) => {
+                    let found = stage(package, bundle, folder, done)
+                    drop_file(package)
+                    .Staged { version, found }
+                }
+            }
+        }
+    }
+}
+
+/// The picture of a GitHub account.
+fn owner_picture(owner: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let .Some(r) = fetch(Request { url: "https://github.com/$owner.png?size=32", headers: ["User-Agent: Bungur"], redirects: true }) else { return .None }
+    if r.status != 200u32 || r.body.len() < 4 { return .None }
+    let png = r.body[0] == 0x89u8 && r.body[1] == 'P'
+    let jpeg = r.body[0] == 0xffu8 && r.body[1] == 0xd8u8
+    if png || jpeg { .Some(r.body) } else { .None }
+}

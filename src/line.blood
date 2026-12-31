@@ -1,0 +1,80 @@
+/// A one-line text input for the palette and the rename prompts.
+namespace bungur
+
+@derive(Eq, Show)
+pub struct Line {
+    pub text: str = ""
+    pub caret: u64 = 0
+    /// Everything is selected, so the next letter replaces it.
+    pub all: bool = false
+}
+
+pub fn Line.of(text: str) -> Line { Line { text: text.clone(), caret: text.len() } }
+
+/// Inserts `s` at the caret; line breaks and control characters are left out.
+pub fn Line.insert(mut l: Line, s: str) {
+    if l.all { l.text = ""; l.caret = 0; l.all = false }
+    let clean = ""
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp >= 32u32 && cp != 127u32 { std.text.push_char(mut clean, c) }
+    }
+    l.text = "${l.text[0..l.caret]}${clean}${l.text[l.caret..l.text.len()]}"
+    l.caret += clean.len()
+}
+
+fn before(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+
+/// The start of the word before `at`.
+fn word_before(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) == ' ' { i -= 1 }
+    while i > 0 && s.byte(i - 1) != ' ' && s.byte(i - 1) != '/' { i -= 1 }
+    if i == at { before(s, at) } else { i }
+}
+
+fn Line.cut(mut l: Line, from: u64) {
+    l.text = "${l.text[0..from]}${l.text[l.caret..l.text.len()]}"
+    l.caret = from
+}
+
+/// Applies an editing key. False when the key means nothing here.
+pub fn Line.key(mut l: Line, c: Chord) -> bool {
+    if c.cmd && c.key == .Char('a') { l.all = !l.text.is_empty(); return true }
+    let all = l.all
+    l.all = false
+    if all && (c.key == .Backspace || c.key == .Delete) { l.text = ""; l.caret = 0; return true }
+    match c.key {
+        .Backspace => if l.caret > 0 { l.cut(if c.cmd { 0 } else if c.alt { word_before(l.text, l.caret) } else { before(l.text, l.caret) }) }
+        .Left => l.caret = if c.cmd { 0 } else if c.alt { word_before(l.text, l.caret) } else { before(l.text, l.caret) }
+        .Right => {
+            let at = l.caret + 1
+            while at < l.text.len() && !l.text.is_char_boundary(at) { at += 1 }
+            l.caret = if c.cmd || at > l.text.len() { l.text.len() } else { at }
+        }
+        .Home => l.caret = 0
+        .End => l.caret = l.text.len()
+        _ => return false
+    }
+    true
+}
+
+/// The parts of `text` that `typed` matches, as byte ranges: the words as typed, or else the first letters of
+/// successive words. Empty when it does not match.
+pub fn matched(text: str, typed: str) -> Vec<(u64, u64)> {
+    let q = std.text.ascii_lower_str(typed.trim())
+    if q.is_empty() { return [] }
+    let t = std.text.ascii_lower_str(text)
+    let whole = t.find(q) catch { NotFound => std.u64.MAX }
+    if whole != std.u64.MAX { return [(whole, whole + q.len())] }
+    let out: Vec<(u64, u64)> = []
+    let next: u64 = 0
+    let start = true
+    for i in 0..t.len() {
+        if next == q.len() { break }
+        let space = t.byte(i) == ' ' || t.byte(i) == 9u8
+        if start && !space && t.byte(i) == q.byte(next) { out.push((i, i + 1)); next += 1 }
+        start = space
+    }
+    if next == q.len() { out } else { [] }
+}

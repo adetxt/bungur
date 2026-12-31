@@ -1,0 +1,356 @@
+/// The mouse over a terminal: selecting, links, clicks that move the shell's cursor, and what programs get.
+namespace bungur
+
+/// Presses closer together than this count as one double or triple click.
+const REPEAT_NS: u64 = 500_000_000
+/// How often a drag past the edge scrolls by a line.
+const GLIDE_NS: u64 = 50_000_000
+/// How far into a cell, as a share of its width, a drag must go to take the cell with it.
+const HALFWAY: f32 = 0.6
+
+/// What a drag grows the selection by.
+@derive(Copy, Eq, Show)
+pub enum Unit { Cell, Word, Line, Output }
+
+/// What the button that is down does: nothing here, something of the terminal package (the
+/// scrollbar or the program), opening a link, or selecting.
+@derive(Copy, Eq, Show)
+pub enum Hold { None, Package, Link, Select }
+
+/// The state of a press and of the presses before it.
+pub struct Gesture {
+    pub hold: Hold = .None
+    pub unit: Unit = .Cell
+    /// Where the first press was, and how far into its cell.
+    pub at: vt.AbsPoint = vt.AbsPoint { abs_row: 0, col: 0 }
+    pub into: f32 = 0.0
+    pub down_x: f32 = 0.0
+    pub down_y: f32 = 0.0
+    /// Lines thrown away by the time of the press, to find its line again later.
+    pub gone: u64 = 0
+    pub screen: vt.ActiveScreen = .Primary
+    /// How many presses, up to three, and when the last one was.
+    pub clicks: u64 = 0
+    pub since: u64 = 0
+    pub moved: bool = false
+    /// The pointer during a drag.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// Whether the button has been dragged since it went down.
+    pub pulled: bool = false
+    pub boxed: bool = false
+    pub glided: u64 = 0
+}
+
+fn sooner(a: vt.AbsPoint, b: vt.AbsPoint) -> bool { a.abs_row < b.abs_row || (a.abs_row == b.abs_row && a.col < b.col) }
+
+fn back(q: vt.AbsPoint, cols: u64) -> vt.AbsPoint { if q.col > 0 { vt.AbsPoint { abs_row: q.abs_row, col: q.col - 1 } } else if q.abs_row > 0 { vt.AbsPoint { abs_row: q.abs_row - 1, col: cols - 1 } } else { q } }
+
+fn ahead(q: vt.AbsPoint, cols: u64, rows: u64) -> vt.AbsPoint { if q.col + 1 < cols { vt.AbsPoint { abs_row: q.abs_row, col: q.col + 1 } } else if q.abs_row + 1 < rows { vt.AbsPoint { abs_row: q.abs_row + 1, col: 0 } } else { q } }
+
+/// The cells picked by a drag from `a` to `b`, each with how far into the cell it is. A cell counts when the
+/// drag covers the point at 60 percent of its width.
+pub fn dragged(a: vt.AbsPoint, a_in: f32, b: vt.AbsPoint, b_in: f32, boxed: bool, cols: u64, rows: u64) -> Option<vt.Selection> {
+    let same = a == b
+    let back_to = if same || (boxed && a.col == b.col) { b_in < a_in } else if boxed { b.col < a.col } else { sooner(b, a) }
+    let with_a = if back_to { a_in >= HALFWAY } else { a_in < HALFWAY }
+    let with_b = if back_to { b_in < HALFWAY } else { b_in >= HALFWAY }
+    let from = a
+    let to = b
+    if boxed {
+        if !with_a { from.col = if back_to { from.col - std.num.min(from.col, 1) } else { std.num.min(from.col + 1, cols - 1) } }
+        if !with_b { to.col = if back_to { std.num.min(to.col + 1, cols - 1) } else { to.col - std.num.min(to.col, 1) } }
+    } else {
+        if !with_a { from = if back_to { back(from, cols) } else { ahead(from, cols, rows) } }
+        if !with_b { to = if back_to { ahead(to, cols, rows) } else { back(to, cols) } }
+    }
+    if !with_a && (same || to == a || (boxed && (a.col == b.col || to.col == a.col))) { return .None }
+    if !with_b && (from == b || (boxed && from.col == b.col)) { return .None }
+    .Some(vt.Selection { anchor: from, focus: to, kind: if boxed { .Block } else { .Char } })
+}
+
+/// The first and last cell of the word at `q`; `ends` are the characters that end words. A line that goes on
+/// in the next row is followed; a cell that was never written has no word.
+pub fn word_at(t: vt.Terminal, q: vt.AbsPoint, ends: Vec<u32>) -> Option<(vt.AbsPoint, vt.AbsPoint)> {
+    let c = t.char_at(q.abs_row, q.col)
+    if c == 0u32 { return .None }
+    let (cols, rows) = (t.cols(), t.total_rows())
+    let stops = ends.contains(c)
+    let from = q
+    while true {
+        if from.col == 0 && (from.abs_row == 0 || !t.line_goes_on(from.abs_row - 1)) { break }
+        let n = back(from, cols)
+        let d = t.char_at(n.abs_row, n.col)
+        if d == 0u32 || ends.contains(d) != stops { break }
+        from = n
+    }
+    let to = q
+    while true {
+        if to.col + 1 >= cols && (to.abs_row + 1 >= rows || !t.line_goes_on(to.abs_row)) { break }
+        let n = ahead(to, cols, rows)
+        let d = t.char_at(n.abs_row, n.col)
+        if d == 0u32 || ends.contains(d) != stops { break }
+        to = n
+    }
+    .Some((from, to))
+}
+
+/// The word nearest to `a` on the way to `b`.
+fn word_towards(t: vt.Terminal, a: vt.AbsPoint, b: vt.AbsPoint, ends: Vec<u32>) -> Option<(vt.AbsPoint, vt.AbsPoint)> {
+    let (cols, rows) = (t.cols(), t.total_rows())
+    let q = a
+    while true {
+        if word_at(t, q, ends) is .Some(w) { return .Some(w) }
+        if q == b { return .None }
+        q = if sooner(a, b) { ahead(q, cols, rows) } else { back(q, cols) }
+    }
+    .None
+}
+
+/// The stretch between two marks of the shell around `q` (prompt, typed command or output): its first cell and
+/// the first one after it. `of` says which kind it is.
+fn stretch(t: vt.Terminal, q: vt.AbsPoint) -> (Option<vt.PromptPhase>, vt.AbsPoint, vt.AbsPoint) {
+    let from = vt.AbsPoint { abs_row: 0, col: 0 }
+    let to = vt.AbsPoint { abs_row: t.total_rows(), col: 0 }
+    let kind: Option<vt.PromptPhase> = .None
+    for i in 0..t.prompt_marks_len() {
+        let .Some(m) = t.prompt_mark_at(i) else { break }
+        let at = vt.AbsPoint { abs_row: m.abs_row, col: m.col }
+        if sooner(q, at) { if !same_kind(kind, m.phase) { to = at; break }; continue }
+        if !same_kind(kind, m.phase) { from = at }
+        kind = .Some(m.phase)
+    }
+    (kind, from, to)
+}
+
+fn same_kind(a: Option<vt.PromptPhase>, b: vt.PromptPhase) -> bool {
+    // Before the first mark everything counts as output.
+    match b { .Prompt => a is .Some(x) && x is .Prompt, .Input => a is .Some(x) && x is .Input, .Output { .. } => if a is .Some(x) { x is .Output { .. } } else { true } }
+}
+
+fn is_blank(c: u32) -> bool { c == 0u32 || c == 32u32 || c == 9u32 }
+
+/// The line at `q` with the rows it goes on in, without blanks at its ends. It stops where the shell's prompt
+/// begins or ends. Nothing for a blank line, unless `blank` asks for it whole.
+pub fn line_at(t: vt.Terminal, q: vt.AbsPoint, blank: bool) -> Option<(vt.AbsPoint, vt.AbsPoint)> {
+    let (cols, rows) = (t.cols(), t.total_rows())
+    let (_, low, high) = stretch(t, q)
+    let from = vt.AbsPoint { abs_row: q.abs_row, col: 0 }
+    while from.abs_row > 0 && t.line_goes_on(from.abs_row - 1) { from.abs_row -= 1 }
+    let to = vt.AbsPoint { abs_row: q.abs_row, col: cols - 1 }
+    while to.abs_row + 1 < rows && t.line_goes_on(to.abs_row) { to.abs_row += 1 }
+    if sooner(from, low) { from = low }
+    if !sooner(to, high) { to = back(high, cols) }
+    let whole = (from, to)
+    while is_blank(t.char_at(from.abs_row, from.col)) { if !sooner(from, to) { return if blank { .Some(whole) } else { .None } }; from = ahead(from, cols, rows) }
+    while is_blank(t.char_at(to.abs_row, to.col)) && sooner(from, to) { to = back(to, cols) }
+    .Some((from, to))
+}
+
+/// What the command at `q` wrote.
+pub fn output_at(t: vt.Terminal, q: vt.AbsPoint) -> Option<(vt.AbsPoint, vt.AbsPoint)> {
+    if t.prompt_marks_len() == 0 { return .None }
+    let (kind, from, high) = stretch(t, q)
+    if kind is .Some(k) && !(k is .Output { .. }) { return .None }
+    let cols = t.cols()
+    let to = back(high, cols)
+    while t.char_at(to.abs_row, to.col) == 0u32 && sooner(from, to) { to = back(to, cols) }
+    .Some((from, to))
+}
+
+pub fn codes(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() { let u: u32 = c; out.push(u) }
+    out
+}
+
+fn picked(s: (vt.AbsPoint, vt.AbsPoint)) -> Option<vt.Selection> { .Some(vt.Selection { anchor: s.0, focus: s.1, kind: .Char }) }
+
+/// The unit at `q` that the current gesture picks.
+fn Pane.unit_at(p: Pane, q: vt.AbsPoint, ends: str) -> Option<(vt.AbsPoint, vt.AbsPoint)> {
+    match p.mouse.unit {
+        .Cell => .None
+        .Word => word_at(p.state.term, q, codes(ends))
+        .Line => line_at(p.state.term, q, false)
+        .Output => output_at(p.state.term, q)
+    }
+}
+
+/// The place under a point of the pane, held inside the text, and how far into the cell it is.
+fn Pane.spot(p: Pane, x: f32, y: f32) -> (vt.AbsPoint, f32) {
+    let m = p.state.metrics
+    let (col, row) = m.hit_cell(x, y, p.state.term.size())
+    let into = std.num.clamp((x - m.pad_x) / std.num.max(m.cell_w, 1.0) - col.to_f32(), 0.0, 0.999)
+    (vt.AbsPoint { abs_row: p.state.term.place_of(row), col }, into)
+}
+
+/// The cell under a point, when it is on the text and not on the edge around it.
+fn Pane.cell_under(p: Pane, x: f32, y: f32) -> Option<(u64, u64)> {
+    let m = p.state.metrics
+    let (cols, rows) = (p.state.term.cols().to_f32(), p.state.term.rows().to_f32())
+    if x < m.pad_x || y < m.pad_y || x >= m.pad_x + cols * m.cell_w || y >= m.pad_y + rows * m.cell_h { return .None }
+    .Some(m.hit_cell(x, y, p.state.term.size()))
+}
+
+/// The left button goes down where a selection may start.
+pub fn Pane.press(mut p: Pane, x: f32, y: f32, mods: vt.KeyMods, now: u64, ends: str) {
+    let (at, into) = p.spot(x, y)
+    let g = p.mouse
+    let screen = p.state.term.modes().screen
+    if mods.shift && g.clicks > 0 && now - std.num.min(g.since, now) > REPEAT_NS && !(p.state.selection is .None) {
+        p.mouse.hold = .Select
+        p.pull(x, y, mods.alt, ends)
+        return
+    }
+    let reach = std.num.max(p.state.metrics.cell_w, 1.0)
+    let (dx, dy) = (x - g.down_x, y - g.down_y)
+    let again = g.clicks > 0 && g.screen == screen && now - std.num.min(g.since, now) <= REPEAT_NS && dx * dx + dy * dy <= reach * reach
+    if again {
+        p.mouse.clicks = std.num.min(g.clicks + 1, 3)
+    } else {
+        p.mouse = Gesture { at, into, down_x: x, down_y: y, gone: p.state.lines_gone(), screen, clicks: 1 }
+    }
+    p.mouse.hold = .Select
+    p.mouse.since = now
+    p.mouse.moved = false
+    p.mouse.pulled = false
+    p.mouse.unit = match p.mouse.clicks { 1 => .Cell, 2 => .Word, _ => if mods.ctrl || mods.super_key { .Output } else { .Line } }
+    let whole = p.unit_at(p.press_place(), ends)
+    p.state.set_selection(if whole is .Some(w) { picked(w) } else { .None })
+}
+
+/// Where the first press was, now that lines may have gone since.
+fn Pane.press_place(p: Pane) -> vt.AbsPoint {
+    let gone = p.state.lines_gone() - std.num.min(p.mouse.gone, p.state.lines_gone())
+    vt.AbsPoint { abs_row: p.mouse.at.abs_row - std.num.min(gone, p.mouse.at.abs_row), col: std.num.min(p.mouse.at.col, p.state.term.cols() - 1) }
+}
+
+/// The pointer moves with the button down.
+pub fn Pane.pull(mut p: Pane, x: f32, y: f32, boxed: bool, ends: str) {
+    p.mouse.x = x
+    p.mouse.y = y
+    p.mouse.pulled = true
+    p.mouse.boxed = boxed
+    if p.mouse.screen != p.state.term.modes().screen { return }
+    let from = p.press_place()
+    let (to, into) = p.spot(x, y)
+    if from != to { p.mouse.moved = true }
+    let t = p.state.term.size()
+    let next: Option<vt.Selection> = match p.mouse.unit {
+        .Cell => dragged(from, p.mouse.into, to, into, boxed, t.cols, p.state.term.total_rows())
+        .Word => {
+            let stops = codes(ends)
+            if word_towards(p.state.term, from, to, stops) is .Some(a) && word_towards(p.state.term, to, from, stops) is .Some(b) { picked(if sooner(to, from) { (b.0, a.1) } else { (a.0, b.1) }) } else { .None }
+        }
+        .Line => if line_at(p.state.term, to, false) is .Some(b) && line_at(p.state.term, from, true) is .Some(a) { picked(if sooner(to, from) { (b.0, a.1) } else { (a.0, b.1) }) } else { .None }
+        .Output => if output_at(p.state.term, from) is .Some(a) {
+            if output_at(p.state.term, to) is .Some(b) { picked(if sooner(to, from) { (b.0, a.1) } else { (a.0, b.1) }) } else { picked(a) }
+        } else { .None }
+    }
+    if next is .Some(_) {
+        if p.mouse.unit == .Cell { p.mouse.moved = true }
+        p.state.set_selection(next)
+    }
+}
+
+/// Which way a drag scrolls: 1 back in time, -1 forward, 0 not at all.
+pub fn Pane.glides(p: Pane) -> i64 {
+    if p.mouse.hold != .Select || !p.mouse.pulled { return 0 }
+    if p.mouse.y <= 1.0 { 1 } else if p.mouse.y > p.fitted.h - 1.0 { -1 } else { 0 }
+}
+
+/// Scrolls for the drags that have left their terminal.
+fn App.glide(mut a: App, now: u64) {
+    for li in 0..a.lives.len() { for p in 0..a.lives[li].win.panes.len() {
+        let way = a.lives[li].win.panes[p].glides()
+        if way == 0 || now - std.num.min(a.lives[li].win.panes[p].mouse.glided, now) < GLIDE_NS { continue }
+        a.lives[li].win.panes[p].mouse.glided = now
+        let _ = a.lives[li].win.panes[p].state.scroll_lines(way, now)
+        let g = a.lives[li].win.panes[p].mouse
+        a.lives[li].win.panes[p].pull(g.x, g.y, g.boxed, a.cfg.word_ends)
+        a.lives[li].dirty = true
+    } }
+}
+
+/// Whether the program in pane `p` gets what the mouse does.
+fn App.gives_mouse(a: App, li: u64, p: u64, mods: vt.KeyMods) -> bool {
+    !(a.lives[li].win.panes[p].state.term.modes().mouse_tracking is .None) && !a.lives[li].win.panes[p].mouse_off && (!mods.shift || a.cfg.shift_captured)
+}
+
+/// The mouse moves or a button goes down or up over pane `p`, whose corner is at `x`, `y`.
+fn App.pane_mouse(mut a: App, li: u64, p: u64, ev: ui.engine.HostEvent, x: f32, y: f32) needs { Desk } {
+    let id = a.lives[li].win.panes[p].id
+    let now = std.sys.Clock.now()
+    let (px, py) = (ev.a.to_f32() / 16.0 - x, ev.b.to_f32() / 16.0 - y)
+    let local = ev
+    local.a = (px * 16.0).to_i32()
+    local.b = (py * 16.0).to_i32()
+    let mods = termview.mods_from_host(ev.mods | a.held_mods)
+    let button = ui.engine.button_from_mods(ev.mods)
+    let gives = a.gives_mouse(li, p, mods)
+    let pass = false
+    let hold = a.lives[li].win.panes[p].mouse.hold
+    if ev.kind == ui.engine.EV_DOWN {
+        a.lives[li].win.panes[p].state.mouse_to_program = gives
+        a.lives[li].win.panes[p].state.note_input(now)
+        if hold != .None && hold != .Package { return }
+        let bar = button == .Left && a.lives[li].win.panes[p].state.over_scrollbar(px, py)
+        if bar || gives {
+            if bar { a.lives[li].win.panes[p].state.mouse_to_program = false } else if gives && button == .Left { a.lives[li].win.panes[p].state.set_selection(.None) }
+            a.lives[li].win.panes[p].mouse.hold = .Package
+            pass = true
+        } else if button == .Left {
+            if a.lives[li].win.panes[p].link is .Some(_) && link_keys(mods) { a.lives[li].win.panes[p].mouse.hold = .Link } else { a.lives[li].win.panes[p].press(px, py, mods, now, a.cfg.word_ends) }
+        } else if button == .Middle { a.paste_picked(li) }
+    } else if ev.kind == ui.engine.EV_UP {
+        if hold == .Package { pass = true } else if button != .Left { return }
+        a.lives[li].win.panes[p].mouse.hold = .None
+        a.lives[li].win.panes[p].mouse.pulled = false
+        let cell = a.lives[li].win.panes[p].cell_under(px, py)
+        if hold == .Link && a.lives[li].win.panes[p].link is .Some(l) && cell is .Some((c, r)) && l.covers(c, r) { a.follow(li, p, l.clone()) }
+        if hold == .Select {
+            if a.lives[li].win.panes[p].state.selection is .Some(_) {
+                if a.cfg.copy_on_select != .Never {
+                    let text = a.lives[li].win.panes[p].state.term.selected_text()
+                    if !text.is_empty() { a.actions.push(.Selected(text)) }
+                }
+            } else if !a.lives[li].win.panes[p].mouse.moved && a.lives[li].win.panes[p].mouse.clicks == 1 && a.cfg.click_moves && cell is .Some((c, r)) {
+                let keys = arrows_to(a.lives[li].win.panes[p], c, r)
+                if !keys.is_empty() { a.actions.push(.SendBytes(std.bytes.Bytes.from_vec(std.bytes.of_str(keys)))) }
+            }
+        }
+    } else {
+        match hold {
+            .Package => pass = true
+            .Link => {}
+            .Select => a.lives[li].win.panes[p].pull(px, py, mods.alt, a.cfg.word_ends)
+            .None => {
+                a.lives[li].win.panes[p].state.mouse_to_program = gives
+                pass = true
+                a.aim_link(li, p, px, py, mods, gives)
+            }
+        }
+    }
+    if pass {
+        let (m, size) = (a.lives[li].win.panes[p].state.metrics, a.lives[li].win.panes[p].state.term.size())
+        if termview.translate_host_event(local, m, size, px, py, "", mut a.lives[li].win.panes[p].tracker) is .Some(input) { a.lives[li].win.panes[p].state.handle_input(input, now, mut a.actions) }
+    }
+    if a.lives[li].win.panes[p].state.dirty { a.lives[li].dirty = true }
+    a.owner(li, id)
+}
+
+/// Settles which link lies under the pointer. Links answer while Command (Super) is held alone.
+fn App.aim_link(mut a: App, li: u64, p: u64, x: f32, y: f32, mods: vt.KeyMods, gives: bool) needs { std.sys.Fs } {
+    let next: Option<PaneLink> = .None
+    if link_keys(mods) && !gives && !a.lives[li].win.panes[p].state.over_scrollbar(x, y) && a.lives[li].win.panes[p].cell_under(x, y) is .Some((c, r)) { next = a.lives[li].win.panes[p].find_link(a.cfg, a.rules, c, r) }
+    let hover: Option<termview.HoverLink> = .None
+    if next is .Some(l) {
+        hover = .Some(termview.HoverLink { spans: l.spans.clone() })
+        if a.cfg.link_previews == .Always || (a.cfg.link_previews == .Marked && l.marked) { next = .Some(PaneLink { shown: shown_target(l.text), ..l.clone() }) }
+    }
+    a.lives[li].win.panes[p].link = move next
+    if a.lives[li].win.panes[p].state.hover != hover { a.lives[li].win.panes[p].state.hover = move hover; a.lives[li].dirty = true }
+}
+
+/// Pastes what was last selected with the mouse.
+fn App.paste_picked(mut a: App, li: u64) needs { std.sys.Clock } { a.paste_text(li, if a.picked.is_empty() { a.selected(li, .Plain, true) ?? "" } else { a.picked.clone() }) }

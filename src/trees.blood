@@ -1,0 +1,285 @@
+/// Git worktrees: finding repositories, making and removing worktrees, and the two panels for it.
+namespace bungur
+
+/// A repository with its worktrees and local branches.
+@derive(Eq, Show)
+pub struct Repo { pub root: str, pub trees: Vec<Worktree> = [], pub branches: Vec<str> = [] }
+
+/// The branches no worktree has checked out.
+pub fn Repo.free(r: Repo) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in r.branches {
+        let used = false
+        for t in r.trees { if t.branch == b { used = true } }
+        if !used { out.push(b.clone()) }
+    }
+    out
+}
+
+fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() } }
+
+pub fn load_repo(folder: str) -> Result<Repo, str> needs { std.sys.Process, std.sys.Fs } {
+    let text = match git(folder, ["worktree", "list", "--porcelain", "-z"]) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let trees = parse_worktrees(text)
+    if trees.is_empty() { return .Err("Git returned no worktrees.") }
+    for i in 0..trees.len() { trees[i].path = real_path(trees[i].path) }
+    let names = match git(folder, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"]) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let branches: Vec<str> = []
+    for b in names.lines() { if !b.is_empty() { branches.push(b.clone()) } }
+    .Ok(Repo { root: trees[0].path.clone(), trees, branches })
+}
+
+fn subfolders(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return out }
+    for e in entries { if !e.name.starts_with(".") && e.kind == .Dir { out.push("$folder/${e.name}") } }
+    out.sort()
+    out
+}
+
+pub fn load_repos(folders: [str], root: str) -> Vec<Repo> needs { std.sys.Process, std.sys.Fs } {
+    let todo = folders.to_vec()
+    let groups = subfolders(root)
+    for g in groups { todo.push(g.clone()) }
+    for g in groups { for f in subfolders(g) { todo.push(f.clone()) } }
+    let seen: Vec<str> = []
+    let out: Vec<Repo> = []
+    for f in todo {
+        let path = real_path(f)
+        if seen.contains(path) { continue }
+        seen.push(path.clone())
+        if load_repo(path) is .Ok(r) {
+            for t in r.trees { seen.push(t.path.clone()) }
+            let known = false
+            for o in out { if o.root == r.root { known = true } }
+            if !known { out.push(r) }
+        }
+    }
+    std.sort.sort_by_key(mut out, { r => std.text.ascii_lower_str(r.root) })
+    out
+}
+
+/// Makes a worktree at `<root>/<repository>/<name>` and gives its path.
+pub fn add_tree(folder: str, root: str, name: str, branch: str, fresh: bool) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\0") { return .Err("Enter a folder name without path separators.") }
+    if branch.is_empty() || branch.starts_with("-") || branch == "HEAD" || branch.contains("\0") { return .Err("Enter a valid branch name.") }
+    if git(folder, ["check-ref-format", "refs/heads/$branch"]) is .Err(_) { return .Err("Enter a valid branch name.") }
+    let repo = match load_repo(folder) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let parent = "$root/${base_name(repo.root)}"
+    let path = "$parent/$name"
+    // Even an empty folder may belong to someone; git itself would use it.
+    if exists(path) { return .Err("The destination already exists. Choose a different folder name.") }
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() { return .Err("The folder $parent can't be created.") }
+    let made = if fresh { git(folder, ["worktree", "add", "-b", branch.clone(), "--", path.clone(), "HEAD"]) } else { git(folder, ["worktree", "add", "--", path.clone(), branch.clone()]) }
+    match made { .Ok(_) => .Ok(real_path(path)), .Err(e) => .Err(e) }
+}
+
+/// Removes a clean, unlocked linked worktree. It never forces: git refuses uncommitted and untracked files, and
+/// ignored files are refused here because git's own check leaves them out.
+pub fn drop_tree(root: str, path: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs } {
+    let repo = match load_repo(root) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let target = real_path(path)
+    let found: Option<Worktree> = .None
+    for t in repo.trees { if t.path == target && !t.main && !t.bare && !t.locked { found = .Some(t.clone()) } }
+    let .Some(tree) = found else { return .Err("The main checkout, bare repositories, and locked worktrees cannot be removed here. Refresh the list and try again.") }
+    if exists(target) || !tree.missing {
+        match git(target, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]) {
+            .Err(e) => return .Err(e)
+            .Ok(ignored) => if !ignored.is_empty() { return .Err("This worktree contains ignored files, such as build output or local configuration. Move or remove those files before removing the worktree.") }
+        }
+    }
+    match git(repo.root, ["worktree", "remove", "--", target]) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+/// The New Worktree popover.
+pub struct Tree {
+    /// The folder the terminal is in, and the repository once it is known.
+    pub folder: str
+    pub repo: Option<Repo> = .None
+    pub busy: bool = true
+    pub fresh: bool = true
+    pub branch: Line = Line {}
+    pub existing: str = ""
+    pub name: Line = Line {}
+    /// Whether the folder name has the keys, not the branch name.
+    pub naming: bool = false
+    pub options: bool = false
+    pub listing: bool = false
+    pub problem: str = ""
+    pub parent: str
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Tree.chosen(t: Tree) -> str { if t.fresh { t.branch.text.trim() } else { t.existing.clone() } }
+
+pub fn Tree.folder_name(t: Tree) -> str {
+    let typed = t.name.text.trim()
+    if typed.is_empty() { t.chosen().replace("/", "-") } else { typed }
+}
+
+pub fn Tree.target(t: Tree) -> str { "${t.parent}/${if t.repo is .Some(r) { base_name(r.root) } else { "" }}/${t.folder_name()}" }
+
+pub fn Tree.ready(t: Tree) -> bool { t.repo is .Some(_) && !t.busy && !t.chosen().is_empty() }
+
+pub enum TreeStep { Swap, List, Take(str), Options, Branch, Name, Create }
+
+/// The Manage Worktrees sheet.
+pub struct Trees {
+    pub repos: Vec<Repo> = []
+    pub busy: bool = true
+    pub problem: str = ""
+    /// The repository shown; empty means all.
+    pub only: str = ""
+    pub listing: bool = false
+    /// Repositories picked by hand, and the worktree waiting for a yes: repository and path.
+    pub added: Vec<str> = []
+    pub removing: Option<(str, str)> = .None
+}
+
+pub enum ListStep { Refresh, List, Only(str), Choose, Prune(str), Open(str), AskRemove { repo: str, path: str }, Remove, Keep, Done }
+
+/// Where worktrees go unless another folder was chosen.
+pub fn App.trees_root(a: App) -> str { if a.saved.worktree_root.is_empty() { "${a.paths.home}/worktrees" } else { a.saved.worktree_root.clone() } }
+
+pub fn App.open_tree(mut a: App, li: u64) {
+    let folder = a.here_always(li)
+    let parent = a.trees_root()
+    let (x, y): (f32, f32) = if a.lives[li].scene.rect_of(plus_id(a.lives[li].win)) is .Some(r) { (r.x, r.bottom() + 4.0) } else { (a.lives[li].win.side() + 12.0, a.lives[li].win.top() + 4.0) }
+    a.lives[li].win.modal = Modal.Tree(Tree { folder: folder.clone(), parent, x, y })
+    a.lives[li].dirty = true
+    a.todo.push(Job.Repo { folder })
+}
+
+pub fn App.open_trees(mut a: App, li: u64) {
+    a.lives[li].win.modal = Modal.Trees(Trees {})
+    a.lives[li].dirty = true
+    a.find_repos([])
+}
+
+/// Every folder a terminal is in.
+fn App.folders(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in a.lives { if !l.closed { for p in l.win.panes { if !p.cwd.is_empty() && !out.contains(p.cwd) { out.push(p.cwd.clone()) } } } }
+    out
+}
+
+fn App.find_repos(mut a: App, extra: [str]) {
+    let folders = a.folders()
+    for e in extra { folders.push(e.clone()) }
+    a.todo.push(Job.Repos { folders, root: a.trees_root() })
+}
+
+/// Whether `folder` is `tree` or inside it.
+pub fn inside(folder: str, tree: str) -> bool { folder == tree || folder.starts_with("$tree/") }
+
+pub fn App.step_tree(mut a: App, li: u64, step: TreeStep) {
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    let .Tree(got) = move modal else { return }
+    let t = got
+    let was = t.listing
+    t.listing = false
+    match step {
+        .Swap => { t.fresh = !t.fresh; t.naming = false; t.problem = "" }
+        .List => t.listing = !was
+        .Take(b) => t.existing = b.clone()
+        .Options => { t.options = !t.options; if !t.options { t.naming = false } }
+        .Branch => t.naming = false
+        .Name => t.naming = true
+        .Create => if t.ready() {
+            t.busy = true
+            t.problem = ""
+            a.todo.push(Job.AddTree { folder: t.folder.clone(), root: t.parent.clone(), name: t.folder_name(), branch: t.chosen(), fresh: t.fresh })
+        }
+    }
+    a.lives[li].win.modal = Modal.Tree(t)
+}
+
+pub fn App.step_trees(mut a: App, mut conns: Conns, li: u64, step: ListStep) needs { Desk } {
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    let .Trees(got) = move modal else { return }
+    let t = got
+    let was = t.listing
+    t.listing = false
+    let next: Option<Job> = .None
+    match step {
+        .Refresh => if !t.busy { t.busy = true; t.problem = ""; a.find_repos(t.added) }
+        .List => t.listing = !was
+        .Only(r) => t.only = r.clone()
+        .Choose => a.ask_path(.Folder, "Choose a Git repository to manage its worktrees.", "Choose", a.here_always(li), .Repository(a.lives[li].win.id))
+        .Prune(repo) => if !t.busy { next = .Some(Job.Prune { repo: repo.clone() }) }
+        .Open(path) => if exists(path) { a.new_tab(mut conns, li, Begin { cwd: path.clone() }); return } else { t.problem = "This worktree directory is unavailable. Refresh the list and try again." }
+        .AskRemove { repo, path } => t.removing = .Some((repo.clone(), path.clone()))
+        .Keep => t.removing = .None
+        .Remove => {
+            if t.removing is .Some((repo, path)) {
+                let used = false
+                for f in a.folders() { if inside(real_path(f), path) { used = true } }
+                if used { t.problem = "A terminal is still using this worktree. Close it or change its directory before removing the worktree." } else { next = .Some(Job.DropTree { repo: repo.clone(), path: path.clone() }) }
+            }
+            t.removing = .None
+        }
+        .Done => if !t.busy { return }
+    }
+    if next is .Some(j) { t.busy = true; t.problem = ""; a.todo.push(j) }
+    a.lives[li].win.modal = Modal.Trees(t)
+}
+
+/// Hands git's answer to the panel that is waiting for it. `.Some` is a window and the worktree to open there.
+pub fn App.tree_answer(mut a: App, d: Done) -> Option<(u64, str)> {
+    for li in 0..a.lives.len() {
+        let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+        a.lives[li].win.modal = match move modal {
+            .Tree(got) => {
+                let t = got
+                if d is .Repo { found } {
+                    t.busy = false
+                    if found is .Ok(r) {
+                        let free = r.free()
+                        t.existing = if free.is_empty() { "" } else { free[0].clone() }
+                        t.repo = .Some(r.clone())
+                    }
+                }
+                if d is .TreeMade { made } {
+                    a.lives[li].dirty = true
+                    match made {
+                        .Ok(path) => return .Some((li, path.clone()))
+                        // A folder that is taken is put right under Options.
+                        .Err(e) => { t.busy = false; t.problem = e.clone(); t.options = true }
+                    }
+                }
+                Modal.Tree(t)
+            }
+            .Trees(got) => {
+                let t = got
+                if d is .Repos { found } { t.busy = false; t.repos = found.clone() }
+                // The answer about a repository picked by hand.
+                if d is .Repo { found } {
+                    t.busy = false
+                    match found {
+                        .Ok(r) => {
+                            t.added.push(r.root.clone())
+                            t.only = r.root.clone()
+                            let known = false
+                            for i in 0..t.repos.len() { if t.repos[i].root == r.root { t.repos[i] = r.clone(); known = true } }
+                            if !known { t.repos.push(r.clone()) }
+                            std.sort.sort_by_key(mut t.repos, { x => std.text.ascii_lower_str(x.root) })
+                        }
+                        .Err(e) => t.problem = e.clone()
+                    }
+                }
+                if d is .TreeDone { found } {
+                    t.busy = false
+                    match found {
+                        .Ok(r) => for i in 0..t.repos.len() { if t.repos[i].root == r.root { t.repos[i] = r.clone() } }
+                        .Err(e) => t.problem = e.clone()
+                    }
+                }
+                Modal.Trees(t)
+            }
+            other => other
+        }
+        a.lives[li].dirty = true
+    }
+    .None
+}

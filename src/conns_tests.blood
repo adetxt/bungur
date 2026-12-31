@@ -1,0 +1,24 @@
+/// Tests for the shell table, against real processes.
+namespace bungur
+
+test "a flood arrives whole, then the end is seen" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let c = Conns.new()
+        let problem = c.spawn(1, "/bin/sh", ["-c", "head -c 300000 /dev/zero | tr '\\0' x"], "/", vt.GridSize { rows: 24, cols: 80 }, [])
+        assert problem is .None
+        let out = std.bytes.Bytes.new()
+        let end = std.sys.Clock.now() + 20_000_000_000
+        let turns: u64 = 0
+        let ended = false
+        while !ended && std.sys.Clock.now() < end {
+            let before = out.len()
+            ended = c.read(1, mut out, 1_048_576, std.sys.Clock.now() + 8_000_000) is .Ended
+            if out.len() > before { turns += 1 }
+        }
+        c.close_all()
+        assert ended
+        assert out.len() == 300_000
+        // One turn per kilobyte would be about 300.
+        assert turns < 200
+    }
+}

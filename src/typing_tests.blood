@@ -1,0 +1,152 @@
+namespace bungur
+
+/// Searches a pane of five lines for "foo".
+test "the find bar steps from the newest match to older ones" {
+    let p = shown("foo one\r\nfoo two\r\nbar\r\nFOO three")
+    p.state.set_find_query("foo")
+    let .Some(first) = p.state.finding else { assert false; return }
+    assert seek_count(first) == "-/3"
+    p.state.find_next(true)
+    let .Some(second) = p.state.finding else { assert false; return }
+    assert seek_count(second) == "1/3"
+    p.state.find_next(true)
+    let .Some(third) = p.state.finding else { assert false; return }
+    assert seek_count(third) == "2/3"
+    p.state.find_next(false)
+    p.state.find_next(false)
+    let .Some(fourth) = p.state.finding else { assert false; return }
+    assert seek_count(fourth) == "3/3"
+    // New output keeps the match that was reached.
+    let asked: Vec<termview.PaneAction> = []
+    p.state.feed(std.bytes.of_str("\r\nmore"), 0, mut asked)
+    let .Some(fifth) = p.state.finding else { assert false; return }
+    assert seek_count(fifth) == "3/3"
+}
+
+/// What a program is sent for `k` while the keyboard protocol of `flags` is on.
+fn sent(k: vt.KeyEvent, side: vt.OptionAsAlt, before: str) -> str {
+    let p = shown("")
+    p.state.set_option_as_alt(side)
+    let out: Vec<termview.PaneAction> = []
+    p.state.feed(std.bytes.of_str(before), 0, mut out)
+    out.clear()
+    p.state.handle_input(termview.PaneInput.Key(k.clone()), S, mut out)
+    let s = std.bytes.Bytes.new()
+    for x in out { if x is .SendBytes(b) { s.push_bytes(b) } }
+    s.to_str() catch { Malformed { .. } => "?" }
+}
+
+fn alt(cp: u32, text: str, side: vt.KeySide) -> vt.KeyEvent {
+    vt.KeyEvent { key: .Char(cp), mods: vt.KeyMods { alt: true, alt_side: side, ..vt.KeyMods.none() }, action: .Press, text: text.clone(), shifted_key: .None, base_layout_key: .None }
+}
+
+test "only the chosen Option key makes Alt chords" {
+    assert sent(alt(98u32, "", .Left), .Left, "") == "\x1bb"
+    assert sent(alt(98u32, "∫", .Right), .Left, "") == "∫"
+    assert sent(alt(98u32, "", .Right), .Right, "") == "\x1bb"
+    assert sent(alt(98u32, "", .Left), .Both, "") == "\x1bb"
+}
+
+test "the number pad types digits unless a program asks for exact keys" {
+    let five = vt.KeyEvent { key: .Keypad(.Digit5), mods: vt.KeyMods.none(), action: .Press, text: "5", shifted_key: .None, base_layout_key: .None }
+    assert sent(five, .None, "") == "5"
+    assert sent(five, .None, "\x1b=") == "5"
+    assert sent(five, .None, "\x1b[>8u") == "\x1b[57404u"
+    assert pad_key(87) == .Some(vt.KeypadKey.Digit5)
+    assert pad_key(0) is .None
+}
+
+test "a release is sent only to programs that ask for it" {
+    let up = vt.KeyEvent { key: .Char(97u32), mods: vt.KeyMods.none(), action: .Release, text: "", shifted_key: .None, base_layout_key: .None }
+    assert sent(up, .None, "") == ""
+    assert sent(up, .None, "\x1b[>1u") == ""
+    assert sent(up, .None, "\x1b[>11u") == "\x1b[97;1:3u"
+}
+
+test "text from an input method loses its control characters" {
+    assert composed_text("日本\x1b語\n") == "日本語\n"
+    assert shifted_key(97u32) == 65u32
+    assert shifted_key(49u32) == 33u32
+    assert shifted_key(228u32) == 228u32
+}
+
+test "fonts share the characters between them" {
+    let main = read_charset("20-7e a0 100-17f\n")
+    assert main == [Chars { from: 0x20u32, to: 0x7eu32 }, Chars { from: 0xa0u32, to: 0xa0u32 }, Chars { from: 0x100u32, to: 0x17fu32 }].to_vec()
+    let left = chars_without([Chars { from: 0x7du32, to: 0x110u32 }, Chars { from: 0x170u32, to: 0x200u32 }], main)
+    assert left == [Chars { from: 0x7fu32, to: 0x9fu32 }, Chars { from: 0xa1u32, to: 0xffu32 }, Chars { from: 0x180u32, to: 0x200u32 }].to_vec()
+    let spans = [termview.FaceSpan { from: 5u32, to: 9u32, face: 1u8 }, termview.FaceSpan { from: 12u32, to: 12u32, face: 2u8 }]
+    assert termview.face_for(spans, 4u32) is .None && termview.face_for(spans, 5u32) == .Some(1u8) && termview.face_for(spans, 9u32) == .Some(1u8)
+    assert termview.face_for(spans, 10u32) is .None && termview.face_for(spans, 12u32) == .Some(2u8) && termview.face_for(spans, 13u32) is .None
+}
+
+test "bold and faint colours follow angelly's rules" {
+    let c = Config {}
+    c.apply("bold-color = #010203")
+    let p = shown("\x1b[1mA\x1b[31mB\x1b[7mC")
+    let asked: Vec<termview.PaneAction> = []
+    p.state.tick(S, mut asked)
+    let before = p.state.snap.rows[0].runs.clone()
+    tint_rows(mut p.state, c)
+    let after = p.state.snap.rows[0].runs.clone()
+    assert after[0].style == before[0].style
+    assert after[1].style.fg == ui.tokens.PackedColor.rgb(1u8, 2u8, 3u8)
+    assert after[2].style == before[2].style
+}
+
+test "system-wide keys are written the way Linux desktops want them" {
+    let .Some(a) = parse_chord("ctrl+shift+super+`") else { assert false; return }
+    assert portal_keys(a) == .Some("CTRL+SHIFT+LOGO+grave")
+    let .Some(b) = parse_chord("alt+page_up") else { assert false; return }
+    assert portal_keys(b) == .Some("ALT+Prior")
+    let .Some(c) = parse_chord("f12") else { assert false; return }
+    assert portal_keys(c) == .Some("F12")
+    assert portal_keys(Chord { key: .Char(228u32) }) is .None
+}
+
+test "the quick terminal hangs on the edge it is set to" {
+    let q = Config {}.quick
+    assert q.place(0.0, 25.0, 1600.0, 900.0) == (0.0, 25.0, 1600.0, 400.0)
+    q.edge = .Bottom
+    assert q.place(0.0, 25.0, 1600.0, 900.0) == (0.0, 525.0, 1600.0, 400.0)
+    q.edge = .Right
+    assert q.place(0.0, 25.0, 1600.0, 900.0) == (1200.0, 25.0, 400.0, 900.0)
+}
+
+test "only pastes that could run something are asked about" {
+    assert risky("ls\nrm", false) && !risky("ls\nrm", true) && !risky("ls", false)
+    // The end mark would let the rest of a paste out.
+    assert risky("a\u{1b}[201~b", true)
+}
+
+test "a program's clipboard letters" {
+    assert clip_named("") == "c" && clip_named("c") == "c" && clip_named("s0") == "s" && clip_named("p") == "p"
+}
+
+test "a selection grows by cells, lines and to the edges" {
+    let t = vt.Terminal.new(3, 10)
+    t.feed_str("one two\r\nthree")
+    let at = vt.AbsPoint { abs_row: 0, col: 2 }
+    let left = grown(t, at, .Left, " ")
+    let down = grown(t, at, .Down, " ")
+    assert left.abs_row == 0 && left.col == 1
+    assert down.abs_row == 1 && down.col == 2
+}
+
+test "moving by words ends at the end of the next word" {
+    let t = vt.Terminal.new(2, 20)
+    t.feed_str("one two three")
+    let ends: Vec<u32> = [32u32]
+    let q = word_move(t, vt.AbsPoint { abs_row: 0, col: 2 }, true, ends)
+    assert q.abs_row == 0 && q.col == 6
+}
+
+test "a program that asks for the terminal's name gets the one TERM has" {
+    let t = vt.Terminal.new(2, 20)
+    t.feed_str("\x1bP+q544e\x1b\\")
+    let answer = ""
+    let events: Vec<vt.Event> = []
+    t.drain_events(mut events)
+    for e in events { if e is .Reply(b) { answer = b.clone().to_str() ?? "" } }
+    assert std.text.ascii_lower_str(answer) == "\x1bp1+r544e=787465726d2d323536636f6c6f72\x1b\\"
+}

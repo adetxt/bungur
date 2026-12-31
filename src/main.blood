@@ -1,0 +1,295 @@
+/// The program: reads the command line and opens the app.
+namespace bungur
+
+pub const VERSION: str = "0.1.0"
+
+const HELP: str = """
+bungur: a terminal with a tab sidebar, tab groups, splits and git worktrees
+
+  bungur [folder]           open a window, in folder if given
+  msg REQUEST               send a request to the running Bungur and print the answer
+  --config FILE             read FILE after the usual config files
+  --data-dir DIR            keep saved windows and settings in DIR
+  --offline                 do not use the network, the keychain or gh
+  --no-restore              do not reopen the windows from last time
+  --list-themes             print the theme names
+  --check-config            print settings that could not be used
+  --shot FILE               draw off screen, save a PNG and exit; saves windows only with --data-dir
+    --act ACTION            first do ACTION, such as new_tab or @click:100,48; repeatable
+    --keys TEXT             then type TEXT
+    --size WxH              the window size
+    --onscreen              use a real window instead
+  --version, --help
+"""
+
+struct Args { folder: str = "", config: str = "", data: str = "", shot: str = "", keys: str = "", acts: Vec<str> = [], size: str = "", restore: bool = true, offline: bool = false, themes: bool = false, check: bool = false, onscreen: bool = false, version: bool = false, help: bool = false }
+
+/// Reads the command line; the error is the part that makes no sense.
+fn parse_args(args: [str]) -> Result<Args, str> {
+    let out = Args {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        let takes = name == "--config" || name == "--data-dir" || name == "--shot" || name == "--keys" || name == "--act" || name == "--size"
+        if takes && i >= args.len() { return .Err("$name needs a value") }
+        let value = if takes { args[i].clone() } else { "" }
+        if takes { i += 1 }
+        match name {
+            "--config" => out.config = value
+            "--data-dir" => out.data = value
+            "--shot" => out.shot = value
+            "--keys" => out.keys = value
+            "--act" => out.acts.push(value)
+            "--size" => out.size = value
+            "--onscreen" => out.onscreen = true
+            "--offline" => out.offline = true
+            "--no-restore" => out.restore = false
+            "--list-themes" => out.themes = true
+            "--check-config" => out.check = true
+            "--version" | "-v" => out.version = true
+            "--help" | "-h" => out.help = true
+            _ => {
+                // Finder passes a process number to apps it starts.
+                if name.starts_with("-psn_") { continue }
+                if name.starts_with("-") { return .Err("there is no option $name") }
+                out.folder = name
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn main() -> u8 {
+    provide { Desk } { provide { std.tasks.PoolTasks } { start() } }
+}
+
+fn start() -> u8 needs { Desk, std.tasks.Tasks } {
+    let given = std.os.args()
+    if given.len() > 0 && given[0] == "msg" { return send_request(given[1..given.len()]) }
+    let args = match parse_args(std.os.args()) {
+        .Ok(x) => x
+        .Err(e) => { std.sys.Stdio.eprintln("bungur: $e. See bungur --help."); return 2u8 }
+    }
+    if args.help { say(HELP); return 0u8 }
+    if args.version { say("bungur $VERSION\n"); return 0u8 }
+    let paths = find_paths(args.data)
+    let pack = read_file(paths.themes) ?? ""
+    if args.themes { say("${std.text.join(theme_names(pack), "\n")}\n"); return 0u8 }
+    if !args.config.is_empty() && read_file(args.config) is .None { std.sys.Stdio.eprintln("bungur: can't read ${args.config}"); return 1u8 }
+    paths.extra = args.config.clone()
+    let cfg = load_config(paths, pack)
+    if args.check {
+        for p in cfg.problems { say("$p\n") }
+        return if cfg.problems.is_empty() { 0u8 } else { 1u8 }
+    }
+    let app = App { paths, pack, cfg, headless: !args.shot.is_empty() && !args.onscreen, keeps: args.shot.is_empty() || !args.data.is_empty() }
+    app.load_state()
+    let conns = Conns.new()
+    let code = 0u8
+    // The network, the keychain and `gh` are left alone while only taking a picture.
+    app.online = args.shot.is_empty() && !args.offline
+    app.prepare()
+    let jobs = std.sync.Channel.new<Job>(0)
+    let done = std.sync.Channel.new<Done>(0)
+    let replies = std.sync.Channel.new<str>(0)
+    let socket = if args.shot.is_empty() && wants_socket() { socket_path() } else { "" }
+    let around = look_around()
+    scope {
+        let w0 = fork { work(jobs, done, around) }
+        let w1 = fork { work(jobs, done, around) }
+        let w2 = fork { work(jobs, done, around) }
+        let ears = fork { serve_socket(socket, done, replies) }
+        let w3 = fork { work(jobs, done, around) }
+        code = app.session(mut conns, args, jobs, done, replies)
+        app.finish()
+        conns.close_all()
+        // Everything is saved, and a slow tool in a worker must not hold the app open.
+        if args.shot.is_empty() { std.sys.Process.exit(code) }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move ears)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move replies)
+    code
+}
+
+/// The windows from the first to the last, or one picture of them.
+fn App.session(mut a: App, mut conns: Conns, args: Args, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, replies: std.sync.Channel<str>) -> u8 needs { Desk } {
+    if !args.shot.is_empty() { return if a.shoot(mut conns, args, jobs, done, replies) { 0u8 } else { 1u8 } }
+    a.open_first(mut conns, args)
+    if a.lives.is_empty() { return 1u8 }
+    a.run(mut conns, jobs, done, replies)
+    0u8
+}
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+/// Reopens last time's windows, or opens a fresh one.
+fn App.open_first(mut a: App, mut conns: Conns, args: Args) needs { Desk } {
+    let folder = args.folder.clone()
+    if !folder.is_empty() { folder = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => a.paths.home.clone() } }
+    let last = std.mem.take(mut a.saved.windows)
+    if args.restore && a.cfg.save_windows && folder.is_empty() { for w in last { a.restore(mut conns, w) } }
+    if a.lives.is_empty() {
+        let begin = Begin { cwd: folder }
+        let li = a.new_window(mut conns, begin) ?? return
+        if a.cfg.fullscreen && a.cfg.own_fullscreen && !a.headless { let _ = ui.WindowHost.toggle_fullscreen(a.lives[li].sh.host_handle()) } else if a.cfg.maximize && !a.headless { let _ = mac_do("zoom") }
+    }
+    if !a.headless { Mac.start(); a.style_windows() }
+    if !a.cfg.problems.is_empty() { let text = std.text.join(a.cfg.problems, "\n"); a.tell(0, "Some settings were not used", text) }
+    if args.shot.is_empty() { a.bind_hotkey() }
+}
+
+/// Registers every key the config marks with `global:`; the number is its place in the list, from 1.
+pub fn App.bind_hotkey(mut a: App) needs { ui.WindowHost, std.sys.Stdio, Linux } {
+    if a.lives.is_empty() { return }
+    if !on_mac() {
+        let out = ""
+        for i in 0..a.cfg.binds.len() {
+            if !a.cfg.binds[i].global || a.cfg.binds[i].chords.len() != 1 || a.cfg.binds[i].actions.is_empty() { continue }
+            if portal_keys(a.cfg.binds[i].chords[0]) is .Some(keys) { out.push("global-${i + 1}\n$keys\n${a.cfg.binds[i].does}\n") }
+        }
+        if out != a.asked_keys { Linux.keys(std.bytes.of_str(out)); a.asked_keys = out }
+        return
+    }
+    for id in std.mem.take(mut a.hotkeys) { let _ = a.lives[0].sh.unregister_hotkey(id) }
+    for i in 0..a.cfg.binds.len() {
+        if !a.cfg.binds[i].global || a.cfg.binds[i].chords.len() != 1 { continue }
+        let c = a.cfg.binds[i].chords[0]
+        let .Some(code) = mac_key(c.key) else { continue }
+        if !a.lives[0].sh.register_hotkey((i + 1).to_u32(), code, ui.Mods { cmd: c.cmd, shift: c.shift, opt: c.alt, ctrl: c.ctrl }) { std.sys.Stdio.eprintln("bungur: the key ${c.text()} is taken by another app") } else { a.hotkeys.push((i + 1).to_u32()) }
+    }
+}
+
+/// Opens the app, replays the given input and saves a picture of the newest window.
+fn App.shoot(mut a: App, mut conns: Conns, args: Args, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, replies: std.sync.Channel<str>) -> bool needs { Desk } {
+    let parts = args.size.split("x")
+    a.first_w = 1000.0
+    a.first_h = 640.0
+    if parts.len() == 2 {
+        a.first_w = real(parts[0], 200.0, 4000.0) ?? a.first_w
+        a.first_h = real(parts[1], 150.0, 4000.0) ?? a.first_h
+    }
+    a.open_first(mut conns, args)
+    if a.lives.is_empty() { return false }
+    // The newest window gets the input and is the one in the picture.
+    let li = a.lives.len() - 1
+    let buf = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    a.settle(mut conns, mut buf, 1500, jobs, done, replies)
+    for name in args.acts {
+        if name.starts_with("@wait:") { a.settle(mut conns, mut buf, whole(name[6..name.len()]) ?? 0, jobs, done, replies) } else if name.starts_with("@") { a.play(mut conns, li, name) } else if parse_action(name) is .Some(action) { a.act(mut conns, li, action) } else { std.sys.Stdio.eprintln("bungur: no action $name") }
+        a.settle(mut conns, mut buf, 700, jobs, done, replies)
+        if a.lives.is_empty() { return false }
+        li = a.lives.len() - 1
+    }
+    if !args.keys.is_empty() {
+        let keys = unescape(args.keys)
+        if a.lives[li].win.modal is .None { let _ = conns.send(a.lives[li].win.focused(), std.bytes.of_str(keys)) } else { a.modal_text(li, keys) }
+        a.settle(mut conns, mut buf, 1500, jobs, done, replies)
+    }
+    if a.lives.is_empty() { return false }
+    a.lives[li].sh.screenshot(args.shot)
+}
+
+/// Replays input: `@wait:500` in milliseconds, `@mods:1` for held Command, `@click:x,y`, `@double:x,y`, `@right:x,y`, `@move:x,y`, `@drag:x,y,x,y` or `@key:super+t`.
+fn App.play(mut a: App, mut conns: Conns, li: u64, step: str) needs { Desk } {
+    let at = step.find(":") catch { NotFound => return }
+    let name = step[0..at].clone()
+    let rest = step[at + 1..step.len()].clone()
+    if name == "@key" {
+        let .Some(c) = parse_chord(rest) else { std.sys.Stdio.eprintln("bungur: no key $rest"); return }
+        let mods: u32 = (if c.cmd { 1u32 } else { 0u32 }) + (if c.shift { 2u32 } else { 0u32 }) + (if c.alt { 4u32 } else { 0u32 }) + (if c.ctrl { 8u32 } else { 0u32 })
+        let code: i32 = match c.key {
+            .Char(cp) => cp.to_i32()
+            .Enter => ui.engine.HOST_KEY_ENTER
+            .Tab => ui.engine.HOST_KEY_TAB
+            .Escape => ui.engine.HOST_KEY_ESCAPE
+            .Backspace => ui.engine.HOST_KEY_BACKSPACE
+            .Up => ui.engine.HOST_KEY_UP
+            .Down => ui.engine.HOST_KEY_DOWN
+            .Left => ui.engine.HOST_KEY_LEFT
+            .Right => ui.engine.HOST_KEY_RIGHT
+            _ => return
+        }
+        // A plain character arrives as text and everything else as a key, as from a real keyboard.
+        let plain = !c.cmd && !c.ctrl && !c.alt && c.key is .Char(cp) && cp != 32u32
+        let typed = if c.shift && c.key is .Char(cp) { shifted_key(cp).to_i32() } else { code }
+        a.event(mut conns, li, if plain { ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods, a: 0i32, b: typed, t_ns: std.sys.Clock.now() } } else { ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0i32, t_ns: std.sys.Clock.now() } })
+        return
+    }
+    let n: Vec<f32> = []
+    for part in rest.split(",") { n.push(real(part.trim(), 0.0, 9999.0) ?? 0.0) }
+    if name == "@mods" { a.held_mods = n[0].to_u32(); a.relink(li); return }
+    if n.len() < 2 { return }
+    let button: u32 = if name == "@right" { 65_536u32 } else { a.held_mods }
+    a.point(mut conns, li, ui.engine.EV_MOVE, a.held_mods, n[0], n[1])
+    if name == "@move" { return }
+    if name == "@double" {
+        a.point(mut conns, li, ui.engine.EV_DOWN, 0u32, n[0], n[1])
+        a.point(mut conns, li, ui.engine.EV_UP, 0u32, n[0], n[1])
+    }
+    a.point(mut conns, li, ui.engine.EV_DOWN, button, n[0], n[1])
+    if name == "@drag" && n.len() == 4 {
+        for k in 1..=8 {
+            let t = k.to_f32() / 8.0
+            a.point(mut conns, li, ui.engine.EV_MOVE, 0u32, n[0] + (n[2] - n[0]) * t, n[1] + (n[3] - n[1]) * t)
+        }
+        a.point(mut conns, li, ui.engine.EV_UP, button, n[2], n[3])
+    } else if name != "@hold" { a.point(mut conns, li, ui.engine.EV_UP, button, n[0], n[1]) }
+}
+
+/// Sends one pointer event, carries out what it caused, and lays the window out again for the next.
+fn App.point(mut a: App, mut conns: Conns, li: u64, kind: u32, mods: u32, x: f32, y: f32) needs { Desk } {
+    a.event(mut conns, li, ui.engine.HostEvent { kind, mods, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: std.sys.Clock.now() })
+    let queue = std.mem.take(mut a.lives[li].win.queue)
+    for m in move queue { a.apply(mut conns, li, m) }
+    a.show(li)
+}
+
+/// Runs turns for about `ms` milliseconds.
+fn App.settle(mut a: App, mut conns: Conns, mut buf: Vec<ui.engine.HostEvent>, ms: u64, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, replies: std.sync.Channel<str>) needs { Desk } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end && !a.quit {
+        // An off-screen window has no display to pace it, so shells are polled.
+        for i in 0..a.wakes.len() { a.wakes[i].fired = true }
+        a.turn(mut conns, mut buf, 5, jobs, done, replies)
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Characters by their macOS key code on a US keyboard; `\x00` marks codes that type nothing.
+const LETTERS: str = "asdfhgzxcv\x00bqweryt123465=97-80]ou[ip\x00lj'k;\\,/nm.\x00 `"
+
+/// The macOS key codes of F1 to F12.
+const F_KEYS: [u32; 12] = [122u32, 120u32, 99u32, 118u32, 96u32, 97u32, 98u32, 100u32, 101u32, 109u32, 103u32, 111u32]
+
+/// The macOS key code on a US keyboard, which system-wide keys are registered by.
+fn mac_key(k: vt.Key) -> Option<u32> {
+    match k {
+        .Char(cp) => {
+            for i in 0..LETTERS.len() { if LETTERS.byte(i).to_u32() == cp && cp != 0u32 { return .Some(i.to_u32()) } }
+            .None
+        }
+        .Enter => .Some(36u32)
+        .Tab => .Some(48u32)
+        .Escape => .Some(53u32)
+        .Backspace => .Some(51u32)
+        .Delete => .Some(117u32)
+        .Home => .Some(115u32)
+        .End => .Some(119u32)
+        .PageUp => .Some(116u32)
+        .PageDown => .Some(121u32)
+        .Left => .Some(123u32)
+        .Right => .Some(124u32)
+        .Down => .Some(125u32)
+        .Up => .Some(126u32)
+        .F(n) => if n >= 1u8 && n <= 12u8 { .Some(F_KEYS[n.to_u64() - 1]) } else { .None }
+        _ => .None
+    }
+}

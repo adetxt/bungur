@@ -1,0 +1,489 @@
+/// Menus, the command palette, prompts and the keys that go to them.
+namespace bungur
+
+/// Opens a menu at the pointer.
+fn App.menu_here(mut a: App, li: u64, move items: Vec<Entry>) needs { Mac } {
+    let (x, y) = (a.lives[li].win.mouse_x, a.lives[li].win.mouse_y)
+    a.menu_at(li, x, y, items)
+}
+
+/// macOS shows menus itself; elsewhere, and in pictures, they are drawn in the window.
+fn App.menu_at(mut a: App, li: u64, x: f32, y: f32, move items: Vec<Entry>) needs { Mac } {
+    a.unhover(li)
+    if on_mac() && !a.headless {
+        let text = a.entries_json(items)
+        a.popup = move items
+        a.popup_in = a.lives[li].win.id
+        a.lives[li].grab = .None
+        Mac.popup(a.popup_in, x.to_f64(), y.to_f64(), std.bytes.of_str(text))
+        return
+    }
+    a.lives[li].win.menu_x = x
+    a.lives[li].win.menu_y = y
+    a.lives[li].win.modal = Modal.Menu { x, y, items: move items, at: .None }
+}
+
+/// Menu lines in the form `bungur_mac_popup` takes.
+fn App.entries_json(a: App, items: [Entry]) -> str {
+    let out: Vec<str> = []
+    for e in items {
+        if e.gap { out.push("{}") }
+        let s = "{\"t\":${std.json.encode(e.label)}"
+        if e.on { s.push(",\"on\":true") }
+        if !e.enabled { s.push(",\"off\":true") }
+        if !e.icon.is_empty() { s.push(",\"f\":${std.json.encode(e.icon)}") }
+        if e.color.rgb(a.cfg.colors.is_dark()) is .Some(c) { s.push(",\"c\":$c") }
+        if e.msg is .Do(action) && a.chord_for(action) is .Some(c) && c.menu_key() is .Some((k, m)) { s.push(",\"k\":${std.json.encode(k)},\"m\":$m") }
+        if !e.sub.is_empty() { s.push(",\"i\":${a.entries_json(e.sub)}") }
+        s.push("}")
+        out.push(s)
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Carries out the line chosen in a menu that macOS showed; `path` is its place, like `3.1`.
+fn App.popped(mut a: App, mut conns: Conns, path: str) needs { Desk } {
+    let items = std.mem.take(mut a.popup)
+    let li = a.lives.len()
+    for i in 0..a.lives.len() { if a.lives[i].win.id == a.popup_in && !a.lives[i].closed { li = i } }
+    if li == a.lives.len() { return }
+    let parts = path.split(".")
+    for k in 0..parts.len() {
+        let i = whole(parts[k]) ?? return
+        if i >= items.len() { return }
+        if k + 1 == parts.len() { a.lives[li].dirty = true; a.apply(mut conns, li, items[i].msg.clone()); return }
+        items = items[i].sub.clone()
+    }
+}
+
+/// Opens a menu below the control `id`.
+fn App.menu_under(mut a: App, li: u64, id: ui.Id, move items: Vec<Entry>) needs { Mac } {
+    if a.lives[li].scene.rect_of(id) is .Some(r) { a.menu_at(li, r.x, r.bottom() + 2.0, items) } else { a.menu_here(li, items) }
+}
+
+/// Opens a menu in the place of the one it was chosen from.
+fn App.submenu(mut a: App, li: u64, move items: Vec<Entry>) { a.lives[li].win.modal = Modal.Menu { x: a.lives[li].win.menu_x, y: a.lives[li].win.menu_y, items: move items, at: .Some(0) } }
+
+fn App.tab_menu(mut a: App, li: u64, id: u64) needs { Mac } {
+    let .Some(t) = a.lives[li].win.tabs.index_of(id) else { return }
+    let items: Vec<Entry> = []
+    let link = if a.lives[li].win.folder_of(t) is .Some(f) && f.status is .Some(s) && s.pull is .Found { url: u, .. } { u } else { "" }
+    let pull = !link.is_empty()
+    if pull { items.push(Entry { label: "Open Pull Request", msg: Msg.OpenUrl(link) }) }
+    let colors: Vec<Entry> = []
+    for c in TAB_COLORS { colors.push(Entry { label: c.name(), msg: Msg.ColorTab { tab: id, color: c }, color: c }) }
+    items.push(Entry { label: "Rename Tab…", msg: Msg.AskTabTitle(id), gap: pull })
+    items.push(Entry { label: "Tab Color", sub: colors, msg: Msg.Stay })
+    items.push(Entry { label: "Add to Group", sub: a.join_menu(li, id), msg: Msg.Stay })
+    if a.lives[li].win.tabs.items[t].group != 0 { items.push(Entry { label: "Remove from Group", msg: Msg.Leave(id) }) }
+    items.push(Entry { label: "Close Tab", msg: Msg.CloseTabId(id), gap: true })
+    items.push(Entry { label: "Close Other Tabs", msg: Msg.CloseOthersOf(id) })
+    items.push(Entry { label: "Close Tabs to the Right", msg: Msg.CloseRightOf(id) })
+    a.menu_here(li, items)
+}
+
+/// The groups tab `id` can be put in.
+fn App.join_menu(a: App, li: u64, id: u64) -> Vec<Entry> {
+    let own = if a.lives[li].win.tabs.index_of(id) is .Some(t) { a.lives[li].win.tabs.items[t].group } else { 0 }
+    let items: Vec<Entry> = [Entry { label: "New Group", msg: Msg.Group(id) }]
+    for i in 0..a.lives[li].win.tabs.groups.len() {
+        let g = a.lives[li].win.tabs.groups[i].id
+        if g == own { continue }
+        items.push(Entry { label: a.lives[li].win.tabs.groups[i].name.clone(), msg: Msg.Join { tab: id, group: g }, color: a.lives[li].win.tabs.groups[i].color, gap: items.len() == 1 })
+    }
+    items
+}
+
+fn App.group_menu(mut a: App, li: u64, id: u64) needs { Mac } {
+    let .Some(g) = a.lives[li].win.tabs.group_index(id) else { return }
+    let colors: Vec<Entry> = []
+    for c in TAB_COLORS { colors.push(Entry { label: c.name(), msg: Msg.ColorGroup { group: id, color: c }, color: c }) }
+    let items: Vec<Entry> = [
+        Entry { label: "Rename Group…", msg: Msg.AskGroupName(id) }
+        Entry { label: "Group Color", sub: colors, msg: Msg.Stay }
+        Entry { label: if a.lives[li].win.tabs.groups[g].collapsed { "Expand Group" } else { "Collapse Group" }, msg: Msg.Collapse(id), gap: true }
+        Entry { label: "Ungroup", msg: Msg.Ungroup(id) }
+        Entry { label: "Close Group", msg: Msg.CloseGroup(id) }
+    ]
+    a.menu_here(li, items)
+}
+
+/// The menu for a right click on a terminal.
+pub fn App.pane_menu(mut a: App, li: u64) needs { Mac } {
+    let still = a.front(li) is .Some(p) && a.lives[li].win.panes[p].readonly
+    let items: Vec<Entry> = [
+        Entry { label: "Copy", hint: a.key_for(.Copy(.Mixed)), msg: Msg.Do(.Copy(.Mixed)) }
+        Entry { label: "Paste", hint: a.key_for(.Paste), msg: Msg.Do(.Paste) }
+        Entry { label: "Select All", hint: a.key_for(.SelectAll), msg: Msg.Do(.SelectAll) }
+        Entry { label: "Find…", hint: a.key_for(.Find), msg: Msg.Do(.Find), gap: true }
+        Entry { label: "Split Right", hint: a.key_for(.NewSplit(.Right)), msg: Msg.Do(.NewSplit(.Right)), gap: true }
+        Entry { label: "Split Left", hint: a.key_for(.NewSplit(.Left)), msg: Msg.Do(.NewSplit(.Left)) }
+        Entry { label: "Split Down", hint: a.key_for(.NewSplit(.Down)), msg: Msg.Do(.NewSplit(.Down)) }
+        Entry { label: "Split Up", hint: a.key_for(.NewSplit(.Up)), msg: Msg.Do(.NewSplit(.Up)) }
+        Entry { label: "Terminal Read-only", msg: Msg.Do(.Readonly), on: still, gap: true }
+        Entry { label: "Change Terminal Title…", msg: Msg.Do(.RenamePane) }
+    ]
+    a.menu_here(li, items)
+}
+
+/// The key bound to `action`, or `.None`. The last one named wins, as in Ghostty.
+pub fn App.chord_for(a: App, action: Action) -> Option<Chord> {
+    let out: Option<Chord> = .None
+    for b in a.cfg.binds { if b.table.is_empty() && !b.global && b.chords.len() == 1 && b.actions.len() == 1 && b.actions[0] == action { out = .Some(b.chords[0]) } }
+    out
+}
+
+/// The key for `action`, as macOS writes it.
+pub fn App.key_for(a: App, action: Action) -> str { if a.chord_for(action) is .Some(c) { c.text() } else { "" } }
+
+// The palette
+
+fn App.palette(a: App, li: u64) -> Vec<Entry> {
+    let top: Vec<Entry> = []
+    let text = a.shared.update.text()
+    if !text.is_empty() {
+        let badge = match a.shared.update { .Found { release } => release.version.clone(), .Ready { version, .. } => version.clone(), _ => "" }
+        match a.shared.update {
+            .Found { .. } => top.push(Entry { label: "Update Bungur and Restart", detail: a.shared.update.description(), icon: "symbol:shippingbox.fill", badge, strong: true, msg: Msg.InstallUpdate })
+            .Ready { .. } => top.push(Entry { label: text, detail: a.shared.update.description(), icon: "symbol:power.circle", badge, strong: true, msg: Msg.Restart })
+            _ => {}
+        }
+        let working = match a.shared.update { .Checking { .. } | .Downloading { .. } | .Preparing(_) | .Found { .. } | .Ready { .. } => true, _ => false }
+        if working { top.push(Entry { label: "Cancel or Skip Update", detail: "Dismiss the current update process", icon: "symbol:xmark.circle", msg: Msg.DropUpdate }) }
+    }
+    let rest: Vec<Entry> = []
+    for c in a.cfg.commands { if parse_action(c.action) is .Some(action) && action != Action.None { rest.push(Entry { label: c.title.clone(), detail: c.detail.clone(), hint: a.key_for(action), msg: Msg.Do(action) }) } }
+    for i in 0..a.lives[li].win.tabs.items.len() {
+        let folder = if a.lives[li].win.pane_index(a.lives[li].win.tabs.items[i].focus) is .Some(p) { a.short_path(a.lives[li].win.panes[p].cwd) } else { "" }
+        let name = a.lives[li].win.tab_title(i)
+        rest.push(Entry { label: "Focus: $name", detail: if !folder.is_empty() && name.contains(folder) { "" } else { folder }, icon: "symbol:rectangle.on.rectangle", color: a.lives[li].win.tabs.items[i].color, msg: Msg.Do(.GotoTab(i + 1)) })
+    }
+    rest.push(Entry { label: "Choose Theme…", detail: "Pick the colors for text and background.", msg: Msg.ThemeList })
+    std.sort.sort_by_key(mut rest, { e => std.text.ascii_lower_str(e.label.replace(":", "\t")) })
+    for e in move rest { top.push(move e) }
+    top
+}
+
+pub fn App.short_path(a: App, path: str) -> str { if inside(path, a.paths.home) { "~${path[a.paths.home.len()..path.len()]}" } else { path.clone() } }
+
+fn App.open_palette(mut a: App, li: u64) {
+    if a.lives[li].win.modal is .Picker { .. } { a.lives[li].win.modal = .None; return }
+    let items = a.palette(li)
+    a.open_picker(li, "Execute a command…", items)
+}
+
+fn App.open_picker(mut a: App, li: u64, title: str, move items: Vec<Entry>) {
+    a.unhover(li)
+    let shown = rank(items, "")
+    a.lives[li].win.modal = Modal.Picker { title: title.clone(), line: Line {}, items: move items, shown, at: .None }
+    a.lives[li].dirty = true
+}
+
+fn App.prompt(mut a: App, li: u64, title: str, text: str, ask: Ask) {
+    let line = Line.of(text)
+    line.all = !text.is_empty()
+    a.lives[li].win.modal = Modal.Prompt { title: title.clone(), detail: "Leave blank to restore the default.", line, ask }
+    a.lives[li].dirty = true
+}
+
+/// Runs line `i` of the open menu or picker.
+fn App.pick(mut a: App, mut conns: Conns, li: u64, i: u64) needs { Desk } {
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    match move modal {
+        .Menu { items, .. } => if i < items.len() && !items[i].sub.is_empty() { a.submenu(li, items[i].sub.clone()) } else if i < items.len() && items[i].enabled { a.apply(mut conns, li, items[i].msg.clone()) }
+        .Picker { items, shown, .. } => if i < shown.len() { a.apply(mut conns, li, items[shown[i]].msg.clone()) }
+        other => a.lives[li].win.modal = other
+    }
+}
+
+/// Finishes a prompt, or a group's name, with what was typed.
+pub fn App.submit(mut a: App, li: u64) {
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    a.lives[li].dirty = true
+    match move modal {
+        .Prompt { line, ask, .. } => {
+            let text = line.text.clone()
+            match ask {
+                .TabTitle(id) => if a.lives[li].win.tabs.index_of(id) is .Some(t) { a.lives[li].win.tabs.items[t].title = text }
+                .PaneTitle(id) => if a.lives[li].win.pane_index(id) is .Some(p) { a.lives[li].win.panes[p].label = text }
+            }
+        }
+        .Rename { group, line } => { let _ = a.lives[li].win.tabs.rename_group(group, line.text) }
+        other => a.lives[li].win.modal = other
+    }
+}
+
+/// Closes what is open over the window, as Escape or a click beside it does.
+pub fn App.dismiss(mut a: App, li: u64) {
+    if a.lives[li].win.modal is .Rename { .. } { a.submit(li); return }
+    // A worktree that is being made is waited for.
+    if a.lives[li].win.modal is .Tree(t) && t.busy && t.repo is .Some(_) { return }
+    a.lives[li].win.modal = .None
+    a.lives[li].dirty = true
+}
+
+/// Gives a key to whatever is open over the window.
+pub fn App.modal_key(mut a: App, mut conns: Conns, li: u64, c: Chord) needs { Desk } {
+    a.lives[li].dirty = true
+    if a.lives[li].win.modal is .Settings(_) { a.page_key(li, c); return }
+    if c.key == .Escape {
+        match a.lives[li].win.modal {
+            .Clip { .. } => a.clip_answer(mut conns, li, false)
+            .Trees(t) => if t.removing is .Some(_) { a.step_trees(mut conns, li, ListStep.Keep) } else { a.step_trees(mut conns, li, ListStep.Done) }
+            _ => a.dismiss(li)
+        }
+        return
+    }
+    if c.key == .Enter {
+        match a.lives[li].win.modal {
+            .Menu { at: i, .. } => if i is .Some(n) { a.pick(mut conns, li, n) }
+            .Picker { at: i, .. } => if i is .Some(n) { a.pick(mut conns, li, n) } else { a.lives[li].win.modal = .None }
+            .Prompt { .. } | .Rename { .. } => a.submit(li)
+            // Enter in the folder's field does nothing.
+            .Tree(t) if t.naming => {}
+            .Confirm { .. } => a.apply(mut conns, li, Msg.Confirmed)
+            .Clip { .. } => a.clip_answer(mut conns, li, true)
+            .Tree(_) => a.step_tree(li, TreeStep.Create)
+            .Trees(t) => if t.removing is .Some(_) { a.step_trees(mut conns, li, ListStep.Remove) }
+            .Notice { .. } => a.lives[li].win.modal = .None
+            _ => {}
+        }
+        return
+    }
+    if a.edit_key(li, c) { return }
+    let step: i64 = if c.key == .Up || c == (Chord { key: .Char('p'), ctrl: true }) { -1 } else if c.key == .Down || c.key == .Tab || c == (Chord { key: .Char('n'), ctrl: true }) { 1 } else { 0 }
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    a.lives[li].win.modal = match move modal {
+        .Menu { x, y, items, at: i } => {
+            let next = if step != 0 { next_enabled(items, i, step) } else { i }
+            Modal.Menu { x, y, items, at: next }
+        }
+        .Picker { title, line, items, shown, at: i, off } => {
+            if step != 0 {
+                let n = shown.len()
+                let next: Option<u64> = if n == 0 { i } else if i is .Some(k) { .Some((k + if step > 0 { 1 } else { n - 1 }) % n) } else { .Some(if step > 0 { 0 } else { n - 1 }) }
+                Modal.Picker { title, line, items, shown, at: next, off: if next is .Some(k) { in_sight(items, shown, k, off) } else { off } }
+            } else if line.key(c) { searched(title, line, items, i, off) } else { Modal.Picker { title, line, items, shown, at: i, off } }
+        }
+        .Prompt { title, detail, line, ask } => {
+            let _ = line.key(c)
+            Modal.Prompt { title, detail, line, ask }
+        }
+        .Rename { group, line } => {
+            let _ = line.key(c)
+            Modal.Rename { group, line }
+        }
+        .Tree(got) => {
+            let t = got
+            if c.key == .Tab && t.options { t.naming = !t.naming && t.fresh || !t.fresh } else if t.naming { let _ = t.name.key(c) } else if t.fresh { let _ = t.branch.key(c) }
+            Modal.Tree(t)
+        }
+        other => other
+    }
+}
+
+/// Paste, copy and the space bar, which mean the same wherever text is typed.
+fn App.edit_key(mut a: App, li: u64, c: Chord) -> bool needs { ui.WindowHost } {
+    if c == (Chord { key: .Char('v'), cmd: true }) {
+        if a.lives[li].sh.clipboard_read() is .Some(text) { a.modal_text(li, text) }
+        return true
+    }
+    // The space bar arrives once, as a key.
+    if c.key == .Char(' ') && !c.cmd && !c.ctrl { a.modal_text(li, " "); return true }
+    false
+}
+
+/// Keys on the settings page.
+fn App.page_key(mut a: App, li: u64, c: Chord) needs { Desk } {
+    if c == (Chord { key: .Char('w'), cmd: true }) { a.turn_knob(li, Knob.Back); return }
+    let .Settings(p) = a.lives[li].win.modal else { return }
+    let (open, editing) = (!p.open.is_empty(), !p.edit.is_empty())
+    if c.key == .Escape {
+        if open || editing { a.drop_edit(li) } else { a.turn_knob(li, Knob.Back) }
+        return
+    }
+    if !editing { return }
+    if c.key == .Enter || c.key == .Tab { a.turn_knob(li, Knob.Show(p.category)); return }
+    if a.edit_key(li, c) { return }
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    a.lives[li].win.modal = match move modal {
+        .Settings(q) => { let next = q; let _ = next.line.key(c); Modal.Settings(next) }
+        other => other
+    }
+}
+
+/// Stops editing a field without saving it, or closes the open list.
+fn App.drop_edit(mut a: App, li: u64) {
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    a.lives[li].win.modal = match move modal {
+        .Settings(q) => { let next = q; if next.open.is_empty() { next.edit = "" }; next.open = ""; Modal.Settings(next) }
+        other => other
+    }
+}
+
+fn next_enabled(items: [Entry], from: Option<u64>, step: i64) -> Option<u64> {
+    let n = items.len().to_i64()
+    let i: i64 = match from { .Some(v) => v.to_i64(), .None => if step > 0 { -1 } else { n } }
+    for _ in 0..n {
+        i = (i + step + n) % n
+        if items[i.to_u64()].enabled { return .Some(i.to_u64()) }
+    }
+    .None
+}
+
+/// The picker after its text changed. Typing chooses the first line; clearing the text lets go of it.
+fn searched(title: str, line: Line, move items: Vec<Entry>, at: Option<u64>, off: f32) -> Modal {
+    let shown = rank(items, line.text)
+    let next: Option<u64> = if line.text.trim().is_empty() { if at == .Some(0) { .None } else { at } } else { .Some(std.num.min(at ?? 0, std.num.max(shown.len(), 1) - 1)) }
+    let top = if next is .Some(k) && k < shown.len() { in_sight(items, shown, k, off) } else { 0.0 }
+    Modal.Picker { title: title.clone(), line: line.clone(), items: move items, shown, at: next, off: top }
+}
+
+/// Types into whatever is open over the window.
+pub fn App.modal_text(mut a: App, li: u64, text: str) {
+    a.lives[li].dirty = true
+    let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
+    a.lives[li].win.modal = match move modal {
+        .Picker { title, line, items, at: i, off, .. } => {
+            line.insert(text)
+            searched(title, line, items, i, off)
+        }
+        .Prompt { title, detail, line, ask } => {
+            line.insert(text)
+            Modal.Prompt { title, detail, line, ask }
+        }
+        .Rename { group, line } => {
+            line.insert(text)
+            Modal.Rename { group, line }
+        }
+        .Tree(got) => {
+            let t = got
+            if t.naming { t.name.insert(text) } else if t.fresh { t.branch.insert(text) }
+            Modal.Tree(t)
+        }
+        .Settings(got) => {
+            let p = got
+            if !p.edit.is_empty() { p.line.insert(text) }
+            Modal.Settings(p)
+        }
+        other => other
+    }
+}
+
+// The menu bar
+
+/// A menu line: its title, its action, and what macOS should know besides.
+struct Bar { t: str, a: str = "", sys: str = "", on: bool = false, off: bool = false, fixed: Option<Chord> = .None, role: str = "", sub: Vec<Bar> = [] }
+
+fn does(title: str, action: str) -> Bar { Bar { t: title.clone(), a: action.clone() } }
+
+fn rule() -> Bar { Bar { t: "" } }
+
+/// The key macOS draws beside a menu line and its modifier bits.
+pub fn Chord.menu_key(c: Chord) -> Option<(str, u32)> {
+    if !(c.cmd || c.ctrl || c.alt) { return .None }
+    let code: u32 = match c.key {
+        .Char(cp) => cp
+        .Enter => 13u32
+        .Tab => 9u32
+        .Backspace => 8u32
+        .Escape => 27u32
+        .Up => 0xF700u32
+        .Down => 0xF701u32
+        .Left => 0xF702u32
+        .Right => 0xF703u32
+        .Delete => 0xF728u32
+        .Home => 0xF729u32
+        .End => 0xF72Bu32
+        .PageUp => 0xF72Cu32
+        .PageDown => 0xF72Du32
+        .F(n) => 0xF703u32 + n.to_u32()
+        _ => return .None
+    }
+    let .Some(ch) = std.text.Char.check(code) else { return .None }
+    let key = ""
+    std.text.push_char(mut key, ch)
+    .Some((key, (if c.cmd { 1u32 } else { 0u32 }) + (if c.shift { 2u32 } else { 0u32 }) + (if c.alt { 4u32 } else { 0u32 }) + (if c.ctrl { 8u32 } else { 0u32 })))
+}
+
+fn App.bar_json(a: App, items: [Bar]) -> str {
+    let out: Vec<str> = []
+    for b in items {
+        if b.t.is_empty() { out.push("{}"); continue }
+        let s = "{\"t\":${std.json.encode(b.t)}"
+        if !b.a.is_empty() { s.push(",\"a\":${std.json.encode(b.a)}") }
+        if !b.sys.is_empty() { s.push(",\"sys\":\"${b.sys}\"") }
+        if !b.role.is_empty() { s.push(",\"role\":\"${b.role}\"") }
+        if b.on { s.push(",\"on\":true") }
+        if b.off { s.push(",\"off\":true") }
+        let chord: Option<Chord> = if b.fixed is .Some(c) { .Some(c) } else if b.a.is_empty() { .None } else if parse_action(b.a) is .Some(action) { a.chord_for(action) } else { .None }
+        if chord is .Some(c) && c.menu_key() is .Some((k, m)) { s.push(",\"k\":${std.json.encode(k)},\"m\":$m") }
+        if b.fixed is .Some(_) { s.push(",\"fixed\":true") }
+        if !b.sub.is_empty() { s.push(",\"i\":${a.bar_json(b.sub)}") }
+        s.push("}")
+        out.push(s)
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn system(title: str, selector: str, key: Option<Chord>) -> Bar { Bar { t: title.clone(), sys: selector.clone(), fixed: key } }
+
+fn under(title: str, move sub: Vec<Bar>) -> Bar { Bar { t: title.clone(), sub: move sub } }
+
+/// The menu bar and the Dock menu, in the form `bungur_mac_menu` takes.
+pub fn App.menu_bar(a: App, li: u64) -> str needs { Mac } {
+    let still = !a.lives[li].closed && a.front(li) is .Some(p) && a.lives[li].win.panes[p].readonly
+    let app: Vec<Bar> = [
+        does("About Bungur", "show_about"), does("Check for Updates…", "check_for_updates"), rule()
+        does("Preferences…", "open_config"), does("Reload Configuration", "reload_config"), rule()
+        Bar { t: "Secure Keyboard Entry", a: "toggle_secure_input", on: a.saved.secure }, does("Make Bungur the Default Terminal", "make_default_terminal"), rule()
+        Bar { t: "Services", role: "services" }, rule()
+        system("Hide Bungur", "hide:", .Some(Chord { key: .Char('h'), cmd: true }))
+        system("Hide Others", "hideOtherApplications:", .Some(Chord { key: .Char('h'), cmd: true, alt: true }))
+        system("Show All", "unhideAllApplications:", .None), rule()
+        does("Quit Bungur", "quit")
+    ]
+    let closed: Vec<Bar> = []
+    for i in 0..a.saved.closed.len() {
+        let n = a.saved.closed[i].tabs.len()
+        closed.push(does("${a.saved.closed[i].title} · ${if n == 1 { "1 tab" } else { "$n tabs" }}", "reopen_closed_window:$i"))
+    }
+    if closed.is_empty() { closed.push(Bar { t: if a.cfg.save_windows { "No Recently Closed Windows" } else { "Window Recovery Is Disabled" }, off: true }) } else {
+        closed.push(rule())
+        closed.push(does("Clear Recently Closed Windows", "clear_closed_windows"))
+    }
+    let file: Vec<Bar> = [
+        does("New Window", "new_window"), does("New Tab", "new_tab"), rule()
+        does("Save Workspace…", "save_workspace"), does("Open Workspace…", "open_workspace")
+        Bar { t: "Reopen Closed Window", a: "undo", off: a.saved.closed.is_empty() }, under("Recently Closed Windows", closed), rule()
+        does("Split Right", "new_split:right"), does("Split Left", "new_split:left"), does("Split Down", "new_split:down"), does("Split Up", "new_split:up"), rule()
+        does("Close", "close_surface"), does("Close Tab", "close_tab:this"), does("Close Window", "close_window"), does("Close All Windows", "close_all_windows")
+    ]
+    let edit: Vec<Bar> = [
+        Bar { t: "Undo", a: "undo", off: a.saved.closed.is_empty() }, Bar { t: "Redo", off: true }, rule()
+        does("Copy", "copy_to_clipboard"), does("Paste", "paste_from_clipboard"), does("Paste Selection", "paste_from_selection"), does("Select All", "select_all"), rule()
+        under("Find", [
+            does("Find…", "start_search"), does("Find Next", "navigate_search:next"), does("Find Previous", "navigate_search:previous"), does("Hide Find Bar", "end_search"), rule()
+            does("Use Selection for Find", "search_selection"), does("Jump to Selection", "scroll_to_selection")
+        ])
+    ]
+    let view_items: Vec<Bar> = [
+        does("Reset Font Size", "reset_font_size"), does("Increase Font Size", "increase_font_size:1"), does("Decrease Font Size", "decrease_font_size:1"), rule()
+        does("Command Palette", "toggle_command_palette"), rule()
+        does("Change Tab Title…", "prompt_tab_title"), does("Toggle Tab Sidebar", "toggle_sidebar"), does("Change Terminal Title…", "prompt_surface_title"), Bar { t: "Terminal Read-only", a: "toggle_readonly", on: still }, rule()
+        does("Quick Terminal", "toggle_quick_terminal")
+    ]
+    let window: Vec<Bar> = [
+        system("Minimize", "performMiniaturize:", .Some(Chord { key: .Char('m'), cmd: true })), does("Zoom", "toggle_maximize"), does("Toggle Full Screen", "toggle_fullscreen"), rule()
+        does("Show/Hide All Terminals", "toggle_visibility"), rule()
+        does("Zoom Split", "toggle_split_zoom"), does("Select Previous Split", "goto_split:previous"), does("Select Next Split", "goto_split:next")
+        under("Select Split", [does("Above", "goto_split:up"), does("Below", "goto_split:down"), does("Left", "goto_split:left"), does("Right", "goto_split:right")])
+        under("Resize Split", [does("Equalize Splits", "equalize_splits"), rule(), does("Move Divider Up", "resize_split:up,10"), does("Move Divider Down", "resize_split:down,10"), does("Move Divider Left", "resize_split:left,10"), does("Move Divider Right", "resize_split:right,10")]), rule()
+        does("Select Next Tab", "next_tab"), does("Select Previous Tab", "previous_tab"), rule()
+        does("Return To Default Size", "reset_window_size"), Bar { t: "Float on Top", a: "toggle_window_float_on_top", on: a.lives[li].win.on_top }, does("Use as Default", "use_as_default_size"), rule()
+        system("Bring All to Front", "arrangeInFront:", .None)
+    ]
+    let help: Vec<Bar> = [Bar { t: "Bungur Help", a: "show_help", fixed: .Some(Chord { key: .Char('?'), cmd: true }) }]
+    let dock: Vec<Bar> = [does("New Window", "new_window"), does("New Tab", "new_tab")]
+    "{\"bar\":[{\"t\":\"Bungur\",\"i\":${a.bar_json(app)}},{\"t\":\"File\",\"i\":${a.bar_json(file)}},{\"t\":\"Edit\",\"i\":${a.bar_json(edit)}},{\"t\":\"View\",\"i\":${a.bar_json(view_items)}},{\"t\":\"Window\",\"role\":\"window\",\"i\":${a.bar_json(window)}},{\"t\":\"Help\",\"role\":\"help\",\"i\":${a.bar_json(help)}}],\"dock\":${a.bar_json(dock)}}"
+}

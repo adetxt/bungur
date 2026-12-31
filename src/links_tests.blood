@@ -1,0 +1,39 @@
+namespace bungur
+
+fn found(text: str) -> Vec<str> {
+    let line = codes(text)
+    let out: Vec<str> = []
+    for f in links_in(line) { out.push("${if f.path { "path " } else { "url " }}${text_of(line, f.from, f.to)}") }
+    out
+}
+
+test "addresses lose the punctuation behind them" {
+    assert found("see https://example.com/a?b=1#c, then") == ["url https://example.com/a?b=1#c"]
+    assert found("(https://en.wikipedia.org/wiki/Rust_(language)).") == ["url https://en.wikipedia.org/wiki/Rust_(language)"]
+    assert found("mail mailto:a@b.co now") == ["url mailto:a@b.co"]
+    assert found("no scheme example.com").is_empty() && found("https://").is_empty()
+    assert found("https://x.io/a/b/c") == ["url https://x.io/a/b/c"]
+}
+
+test "paths are links" {
+    assert found("open ./src/main.rs:12:3 and ~/notes.txt") == ["path ./src/main.rs:12:3", "path ~/notes.txt"]
+    assert found("cd /usr/local/bin") == ["path /usr/local/bin"]
+    assert found("a/b is not a path").is_empty()
+    assert found("../up") == ["path ../up"]
+    assert plain_path("a/b.rs:12:3") == "a/b.rs" && plain_path("a/b.rs:12") == "a/b.rs" && plain_path("a/b.rs") == "a/b.rs"
+}
+
+test "only safe targets open without a question" {
+    provide { std.sys.Host } {
+        assert weigh("https://example.com") == .Open && weigh("mailto:a@b.co") == .Open
+        assert weigh("ssh://host") == .Ask
+        assert weigh("example.com") == .Refuse(NO_URL) && weigh("") == .Refuse(NO_URL)
+        assert weigh("https:foo") == .Refuse(NO_HOST) && weigh("https:///x") == .Refuse(NO_HOST)
+        assert weigh("https://a\u{202e}b") == .Refuse(SLY)
+        assert weigh("file://other/etc") == .Refuse(NO_URL) && weigh("file:///etc?x") == .Refuse(NO_URL)
+        assert weigh("file:///not/there") == .Refuse(NO_FILE)
+        assert weigh("file:///bin/ls") == .Refuse(WOULD_RUN)
+        assert weigh("file:///etc/hosts") is .OpenFile(_)
+        assert shown_target("https://a\u{202e}b") == "https://a\\u{202E}b"
+    }
+}
