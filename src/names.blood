@@ -843,6 +843,8 @@ pub fn named_color(name: str) -> Option<str> {
 }
 
 pub fn known_key(key: str) -> bool {
+    // Bungur's own.
+    if key == "sidebar-animation" { return true }
     for line in KNOWN_KEYS.lines() { for word in line.split(" ") { if word == key { return true } } }
     false
 }

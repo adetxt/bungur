@@ -195,6 +195,8 @@ pub struct Win {
     pub bell_border: bool = false
     /// How far a moving progress bar has come, from 0 to 1.
     pub spin: f32 = 0.0
+    /// Which picture of the street the sidebar shows.
+    pub street: u64 = 0
     pub modal: Modal = .None
     pub queue: Vec<Msg> = []
     /// What is dragged once it has moved far enough, and its landing place.

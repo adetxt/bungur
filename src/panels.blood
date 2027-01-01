@@ -361,7 +361,7 @@ fn section(l: Look, p: Page, name: str, all: [Category], mut v: ui.View<Msg>) {
         v.row("category:${c.title()}", ui.Box { w: .Fill, h: pt(32.0), gap: 8.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             v.on_click(Msg.Settings(.Show(c)))
             v.describe_click_label(c.title())
-            sym(mut v, "icon", c.symbol(), 16.0, 12.0, 0u8, .Color { color: if chosen { l.accent } else { l.quiet } })
+            sym(mut v, "icon", c.symbol(), 16.0, 12.0, 0u8, .Color { color: if chosen { l.spot } else { l.quiet } })
             v.text("text", c.title(), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
         }
     }
@@ -446,7 +446,7 @@ fn draw_choices(w: Win, l: Look, p: Page, mut v: ui.View<Msg>) {
                         v.row_at("choice", i, ui.Box { w: .Fill, h: pt(24.0), gap: 6.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                             v.on_click(Msg.Settings(lines[i].2.clone()))
                             v.text_box("text", lines[i].0, .Fill, pt(16.0), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
-                            if lines[i].1 { sym(mut v, "on", "checkmark", 12.0, 10.0, 2u8, .Color { color: l.accent }) }
+                            if lines[i].1 { sym(mut v, "on", "checkmark", 12.0, 10.0, 2u8, .Color { color: l.spot }) }
                         }
                     }
                 }

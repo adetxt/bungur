@@ -24,6 +24,9 @@ pub struct Shared {
     pub apps: Vec<AppInfo> = []
     pub opener: Option<AppInfo> = .None
     pub tracker: bool = true
+    /// The sidebar shows the street, and whether it must stand still.
+    pub street: bool = true
+    pub calm: bool = false
     pub plus_in_title: bool = false
     /// Unix seconds moved into the local zone, for the texts that count down.
     pub now: i64 = 0
@@ -47,6 +50,8 @@ pub fn App.publish(mut a: App) needs { std.sys.Clock, Mac } {
     a.shared.zone = Mac.zone(now)
     a.shared.now = now + a.shared.zone
     a.shared.tracker = a.saved.tracker
+    a.shared.street = a.cfg.sidebar_animation
+    a.shared.calm = mac_is(CALM)
     a.shared.plus_in_title = a.saved.plus_in_title
     a.shared.opener = pick_opener(a.shared.apps, a.saved.opener)
     for li in 0..a.lives.len() {

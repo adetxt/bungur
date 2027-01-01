@@ -1,0 +1,168 @@
+/// The bus that drives through a city at night, in letters, under the tabs of the sidebar.
+namespace bungur
+
+/// How many rows of text the street has, and the height of one in points.
+const STREET_ROWS: u64 = 11
+const STREET_ROW_H: f32 = 10.5
+const STREET_PT: f32 = 9.0
+/// The street with the space around it.
+pub const STREET_H: f32 = 130.0
+/// The time between two pictures.
+pub const STREET_STEP: u64 = 100_000_000
+
+/// What a letter belongs to, which decides its colour.
+@derive(Copy, Eq, Show)
+pub enum Paint { Far, Near, Body, Light }
+
+const PAINTS: [Paint; 4] = [.Far, .Near, .Body, .Light]
+
+/// A backquote lets what is behind show through.
+const BUS: [str; 5] = [
+    "`__________________________`"
+    "|[  ][  ][  ][  ][  ]|    \\`"
+    "|____________________|_____\\"
+    "|                    |    ( "
+    "'--( )-------------( )-----'"
+]
+const BUS_W: u64 = 28
+/// The row of the bus's roof, and the last row of the houses.
+const BUS_TOP: u64 = 5
+const GROUND: u64 = 9
+
+/// Widths and heights of the houses, which repeat.
+const HOUSES: [(u64, u64); 12] = [(7, 6), (5, 8), (9, 5), (4, 7), (6, 5), (8, 7), (5, 6), (10, 8), (4, 5), (7, 7), (6, 8), (8, 6)]
+const HOUSES_W: u64 = 79
+
+/// Letters in a grid, each with what it belongs to.
+pub struct Sketch { cols: u64, letters: Vec<u8>, paints: Vec<Paint> }
+
+fn Sketch.put(mut s: Sketch, x: i64, row: u64, text: str, paint: Paint) {
+    for i in 0..text.len() {
+        let at = x + i.to_i64()
+        if text.byte(i) == '`' || at < 0 || at >= s.cols.to_i64() { continue }
+        let cell = row * s.cols + at.to_u64()
+        s.letters[cell] = text.byte(i)
+        s.paints[cell] = paint
+    }
+}
+
+/// The letters of `row` that belong to `paint`, with spaces for the others; empty when there are none.
+pub fn Sketch.line(s: Sketch, row: u64, paint: Paint) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.cols)
+    let any = false
+    for x in 0..s.cols {
+        let cell = row * s.cols + x
+        let mine = s.paints[cell] == paint && s.letters[cell] != ' '
+        if mine { any = true }
+        out.push_byte(if mine { s.letters[cell] } else { ' ' })
+    }
+    if any { std.text.from_utf8_lossy(out.view_of()) } else { "" }
+}
+
+/// A number that looks random but is always the same for the same place.
+@overflow(wrap)
+fn chance(a: u64, b: u64) -> u64 {
+    let n = a * 0x9E3779B97F4A7C15 + b * 0xC2B2AE3D27D4EB4F + 0x165667B19E3779F9
+    n = (n ^ (n >> 29)) * 0xBF58476D1CE4E5B9
+    n ^ (n >> 32)
+}
+
+/// Picture number `frame` of the street, `cols` letters wide.
+pub fn street(cols: u64, frame: u64) -> Sketch {
+    let s = Sketch { cols, letters: Vec.filled<u8>(cols * STREET_ROWS, ' '), paints: Vec.filled<Paint>(cols * STREET_ROWS, .Far) }
+    // Stars that go out now and then.
+    for row in 0..4 {
+        for x in 0..cols {
+            let n = chance(x, row) % 100
+            if n < 6 && (frame / 8 + n * 7) % 11 != 0 { s.put(x.to_i64(), row, if n < 2 { "+" } else { "." }, .Far) }
+        }
+    }
+    s.put(cols.to_i64() - 6, 0, " _ ", .Near)
+    s.put(cols.to_i64() - 6, 1, "(_(", .Near)
+    // Houses pass slowly, as they are far away.
+    let x = 0i64 - (frame / 4 % HOUSES_W).to_i64()
+    let n: u64 = 0
+    while x < cols.to_i64() {
+        let (w, h) = HOUSES[n % HOUSES.len()]
+        let top = GROUND - h
+        s.put(x, top, "`${"_".repeat(w - 2)}`", .Far)
+        for row in top + 1..GROUND {
+            s.put(x, row, "|${" ".repeat(w - 2)}|", .Far)
+            for k in 1..w - 1 {
+                // A window changes every few seconds at most.
+                if k % 2 == 1 && chance(n % HOUSES.len() * 16 + k, row * 64 + (frame + k * 31) / 160 % 4) % 5 < 2 { s.put(x + k.to_i64(), row, ":", .Far) }
+            }
+        }
+        x += w.to_i64()
+        n += 1
+    }
+    // What stands at the roadside passes faster, and the lane marks faster still.
+    s.put(0, GROUND, "_".repeat(cols), .Near)
+    let near = cols + 60
+    lamp(mut s, cols.to_i64() - (frame % near).to_i64())
+    bus_stop(mut s, cols.to_i64() - ((frame + near / 2) % near).to_i64())
+    for k in 0..cols { if (k + frame * 2) % 9 < 5 { s.put(k.to_i64(), STREET_ROWS - 1, "=", .Near) } }
+    bus(mut s, (cols.to_i64() - BUS_W.to_i64()) / 2 + 1, frame)
+    s
+}
+
+fn lamp(mut s: Sketch, x: i64) {
+    s.put(x, 2, "`___`", .Near)
+    s.put(x, 3, "o```|", .Light)
+    s.put(x + 4, 3, "|", .Near)
+    for row in 4..=GROUND { s.put(x + 4, row, "|", .Near) }
+}
+
+fn bus_stop(mut s: Sketch, x: i64) {
+    s.put(x, 3, "[TERMINAL]", .Light)
+    for row in 4..=GROUND { s.put(x + 4, row, "||", .Near) }
+}
+
+fn bus(mut s: Sketch, x: i64, frame: u64) {
+    for i in 0..BUS.len() { s.put(x, BUS_TOP + i, BUS[i], .Body) }
+    s.put(x + 23, BUS_TOP + 1, ">", .Light)
+    if frame / 5 % 2 == 0 { s.put(x + 24, BUS_TOP + 1, "_", .Light) }
+    s.put(x + 5, BUS_TOP + 3, "B U N G U R", .Light)
+    s.put(x + 27, BUS_TOP + 3, "*", .Light)
+    s.put(x + 28, BUS_TOP + 3, if frame / 2 % 2 == 0 { "- - -" } else { " - - " }, .Light)
+    let spoke = ["|", "/", "-", "\\"][frame % 4].clone()
+    for wheel in [4i64, 20i64] { s.put(x + wheel, BUS_TOP + 4, spoke, .Light) }
+    // Smoke gets thinner on its way back.
+    for k in 0..3 {
+        let age = (frame / 2 + k * 2) % 6
+        s.put(x - 1 - age.to_i64(), GROUND - 1 - age / 3, if age < 2 { "o" } else if age < 4 { "." } else { "`" }, .Near)
+    }
+}
+
+/// Whether the sidebar has room for the street under its tabs.
+pub fn Win.has_street(w: Win) -> bool {
+    if !w.shared.street || w.side() == 0.0 { return false }
+    let used = (if w.top() == 0.0 { TITLE_H } else { w.top() }) + FOOTER_H + 8.0
+    for r in w.tabs.rows() { used += 2.0 + (if r is .Header { .. } { HEADER_H } else { ITEM_H }) }
+    w.h - used >= STREET_H + ITEM_H
+}
+
+/// Whether the bus drives: only in the window in use, and not for people who want less motion or to save power.
+pub fn Win.drives(w: Win) -> bool { w.active && !w.shared.calm && w.modal is .None && w.has_street() }
+
+fn draw_street(w: Win, l: Look, mut v: ui.View<Msg>) {
+    // The width of a letter, from a terminal's own measure of the same font.
+    let letter = STREET_PT * 0.6
+    if !w.panes.is_empty() && w.panes[0].font_pt > 0.0 { letter = (w.panes[0].state.metrics.cell_w - w.panes[0].state.metrics.drift) / w.panes[0].font_pt * STREET_PT }
+    if !(letter > 2.0) { return }
+    let cols = std.num.clamp((w.sidebar_w / letter).to_u64() + 1, 20, 200)
+    let s = street(cols, w.street)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("street", ui.Box { w: .Fill, h: pt(STREET_H), style: clip }) { mut v =>
+        v.decorative()
+        for p in 0..PAINTS.len() {
+            let ink = match PAINTS[p] { .Far => ui.Color.mix_srgb(l.side, l.ink, if l.dark { 0.24 } else { 0.28 }), .Near => l.faint, .Body => l.spot, .Light => l.ink }
+            let look = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(STREET_PT, FACE), skip_text_measure: true })
+            for row in 0..STREET_ROWS {
+                let text = s.line(row, PAINTS[p])
+                if text.is_empty() { continue }
+                v.stack_at("row", p * STREET_ROWS + row, at(0.0, 6.0 + row.to_f32() * STREET_ROW_H)) { mut v => v.text_box("text", text, pt(cols.to_f32() * letter + 8.0), pt(STREET_ROW_H + 2.0), look) }
+            }
+        }
+    }
+}

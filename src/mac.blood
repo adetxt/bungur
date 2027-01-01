@@ -47,6 +47,9 @@ pub extern service Mac {
 
 pub const MAC_ACTIVE: i32 = 1
 
+/// The bit for less motion or saved power, both set in System Settings.
+pub const CALM: i32 = 16i32
+
 pub fn mac_is(bit: i32) -> bool needs { Mac } { Mac.state() & bit != 0i32 }
 
 /// Asks macOS for one of the named things in `bungur_mac_do`.

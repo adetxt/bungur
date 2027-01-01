@@ -105,6 +105,7 @@ pub fn Page.fields(p: Page) -> Vec<Field> {
             pick("Window theme", "Choose whether the window follows the system appearance or terminal theme.", "window-theme", ["auto", "system", "light", "dark", "ghostty"])
             text_field("Background opacity", "Window background opacity, from 0 (transparent) to 1 (opaque).", "background-opacity")
             pick("Background blur", "Blur what is behind a transparent window background.", "background-blur", ON_OFF)
+            pick("Sidebar animation", "Show a bus driving through the city when there is room under the tabs.", "sidebar-animation", ON_OFF)
             Field.Tracker
         ]
         .Cursor => [

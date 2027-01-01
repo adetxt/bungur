@@ -32,3 +32,26 @@ test "config files layer, include each other and survive a loop" {
         } catch { std.sys.IoError { .. } => { assert false } }
     }
 }
+
+test "Bungur's own themes and settings" {
+    provide { std.sys.Host } {
+        try {
+            let t = std.r#test.TempDir.with_prefix("bungur")?
+            let root = t.path()
+            let p = Paths { home: "$root/home", data: "$root/data", themes: "" }
+            let pack = read_file("assets/themes.txt") ?? ""
+            let first = load_config(p, pack)
+            // The same colours are built in, for when the theme file is missing.
+            assert first.theme == "Bungur Dark" && first.colors == Colors.default() && first.problems.is_empty()
+            assert write_file("$root/data/config", "theme = Angelly Light\n")
+            let light = load_config(p, pack)
+            assert light.theme == "Bungur Light" && !light.colors.is_dark() && light.problems.is_empty()
+            assert find_theme(pack, "Angelly Dark") is .None
+            assert first.sidebar_animation
+            assert write_file("$root/data/config", "sidebar-animation = false\n")
+            let still = load_config(p, pack)
+            assert !still.sidebar_animation && still.problems.is_empty()
+            t.close()?
+        } catch { std.sys.IoError { .. } => { assert false } }
+    }
+}

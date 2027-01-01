@@ -21,19 +21,19 @@ fn hex(v: u32) -> vt.Rgb {
     vt.Rgb { r: ((v >> 16u32) & 255u32).to_u8(), g: ((v >> 8u32) & 255u32).to_u8(), b: (v & 255u32).to_u8() }
 }
 
-/// Angelly Dark, the default look.
+/// Bungur Dark, the default look.
 pub fn Colors.default() -> Colors {
     Colors {
         ansi: [
-            hex(0x332832), hex(0xd66b91), hex(0x83b394), hex(0xd2aa72), hex(0x98a9dc), hex(0xc18eb4), hex(0x83b9bc), hex(0xeadde5),
-            hex(0x897785), hex(0xed83a7), hex(0x9bc9a9), hex(0xe4bd88), hex(0xafbef0), hex(0xd4a5c7), hex(0x9bcdd0), hex(0xfff8fc),
+            hex(0x1c1a1a), hex(0xee3d52), hex(0x8fb07c), hex(0xd9b26f), hex(0x8aa0c8), hex(0xd2859f), hex(0x84b5ae), hex(0xd4d0ce),
+            hex(0x7d7677), hex(0xff6b7c), hex(0xaecf9b), hex(0xffe6a3), hex(0xafc2e6), hex(0xff93ae), hex(0xa8d5cd), hex(0xffffff),
         ]
-        bg: hex(0x211922)
-        fg: hex(0xf0e2eb)
-        cursor: .Some(hex(0xf09abb))
-        cursor_text: .Some(hex(0x211922))
-        selection: .Some(hex(0x593c52))
-        selection_text: .Some(hex(0xfff8fc))
+        bg: hex(0x0c0c0c)
+        fg: hex(0xe6e6e6)
+        cursor: .Some(hex(0xdc1f3a))
+        cursor_text: .Some(hex(0xffffff))
+        selection: .Some(hex(0x4b1a26))
+        selection_text: .Some(hex(0xfff3ec))
     }
 }
 
@@ -210,6 +210,8 @@ pub struct Config {
     pub trim_copies: bool = true
     pub clear_on_copy: bool = false
     pub confirm_close: ConfirmClose = .WhenBusy
+    /// `sidebar-animation`: the bus under the tabs.
+    pub sidebar_animation: bool = true
     pub command: str = ""
     pub working_directory: str = ""
     pub shell_integration: Shell = .Detect
@@ -584,6 +586,7 @@ fn Config.set(mut c: Config, key: str, value: str) -> bool {
             "always" => c.confirm_close = .Always
             _ => return false
         }
+        "sidebar-animation" => c.sidebar_animation = yes(value)
         "command" => c.command = value.clone()
         "working-directory" => c.working_directory = value.clone()
         "shell-integration" => { let .Some(v) = shell_named(value) else { return false }; c.shell_integration = v }

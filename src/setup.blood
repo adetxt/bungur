@@ -92,8 +92,11 @@ pub fn read_config(p: Paths, pack: str, files: [str]) -> Config needs { std.sys.
         }
     }
     // The theme lies under everything the files say, wherever they name it.
-    let named: Option<str> = .Some("Angelly Dark")
+    let named: Option<str> = .Some("Bungur Dark")
     for s in lines { if s.key == "theme" && s.value is .Some(v) { if v.is_empty() { named = .None } else if theme_name(v) is .Some(n) { named = .Some(n) } } }
+    // Angelly's own themes are not here, so a config from there gets the Bungur theme of the same kind.
+    if named is .Some("Angelly Dark") { named = .Some("Bungur Dark") }
+    if named is .Some("Angelly Light") { named = .Some("Bungur Light") }
     if named is .None { c.colors = Colors.plain() }
     if named is .Some(name) {
         match theme_text(p, pack, name) {
@@ -106,7 +109,7 @@ pub fn read_config(p: Paths, pack: str, files: [str]) -> Config needs { std.sys.
                 c.theme = name
             }
             // Without the theme file, the built-in colours are the same as the first theme's.
-            .None => if name != "Angelly Dark" { c.colors = Colors.plain(); c.problems.push("theme \"$name\" not found") }
+            .None => if name != "Bungur Dark" { c.colors = Colors.plain(); c.problems.push("theme \"$name\" not found") }
         }
     }
     c.take(lines)

@@ -94,7 +94,7 @@ Supported keys:
 `quit-after-last-window-closed`, `resize-overlay`, `resize-overlay-duration`, `resize-overlay-position`,
 `right-click-action`, `scroll-to-bottom`, `scrollback-limit`, `scrollback-limit-bytes`,
 `scrollback-limit-lines`, `selection-clear-on-copy`, `selection-clear-on-typing`, `selection-word-chars`,
-`shell-integration`, `shell-integration-features`, `split-divider-color`, `split-preserve-zoom`,
+`shell-integration`, `shell-integration-features`, `sidebar-animation`, `split-divider-color`, `split-preserve-zoom`,
 `tab-inherit-working-directory`, `theme`, `title`, `unfocused-split-fill`, `unfocused-split-opacity`,
 `wait-after-command`, `window-colorspace`, `window-decoration`, `window-height`, `window-inherit-font-size`,
 `window-inherit-working-directory`, `window-new-tab-position`, `window-padding-balance`, `window-padding-x`,
@@ -102,6 +102,9 @@ Supported keys:
 `working-directory`.
 
 `window-padding-x` and `window-padding-y` take one value, or two as in `4,8` for the two sides.
+
+The bus under the tabs drives only in the window in use, and stands still with Reduce Motion or Low Power Mode on.
+`sidebar-animation = false` removes it.
 
 Icons that the chosen font lacks come from JetBrains Mono Nerd Font in `assets/fonts`, cut down to its icons with
 `tools/icon-font.py`.
@@ -138,6 +141,7 @@ Command key or `@wait:MS`. `--offline` keeps any run from using the network.
 | `draw.blood`, `window.blood` | what a window shows, and its state |
 | `model.blood`, `splits.blood` | tabs, groups and split layout |
 | `config.blood`, `actions.blood`, `setup.blood` | settings, key bindings, paths and shell start-up |
+| `street.blood` | the bus in the sidebar |
 | `chrome.blood`, `pages.blood`, `panels.blood`, `term.blood` | title bar and sidebar, settings page, panels, menus of a terminal |
 | `pane.blood` | words, links, colours and command times inside a terminal |
 | `quota.blood`, `pulls.blood`, `status.blood`, `update.blood` | usage meters, pull requests, git status, updates |

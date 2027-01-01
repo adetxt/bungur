@@ -3,7 +3,7 @@ namespace bungur
 
 /// Chrome colours worked out from the terminal's own background and text.
 @derive(Copy)
-struct Look { bg: ui.Color, ink: ui.Color, quiet: ui.Color, faint: ui.Color, line: ui.Color, side: ui.Color, hover: ui.Color, chosen: ui.Color, panel: ui.Color, accent: ui.Color, bell: ui.Color, red: ui.Color, green: ui.Color, split: ui.Color, dark: bool }
+struct Look { bg: ui.Color, ink: ui.Color, quiet: ui.Color, faint: ui.Color, line: ui.Color, side: ui.Color, hover: ui.Color, chosen: ui.Color, panel: ui.Color, accent: ui.Color, spot: ui.Color, bell: ui.Color, red: ui.Color, green: ui.Color, split: ui.Color, dark: bool }
 
 fn paint(c: vt.Rgb, a: f32) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, a) }
 
@@ -32,7 +32,9 @@ fn look(c: Colors) -> Look {
         hover: ui.Color.mix_srgb(bg, fg, if dark { 0.2 } else { 0.11 })
         chosen: ui.Color.mix_srgb(bg, fg, if dark { 0.14 } else { 0.07 })
         panel: if dark { ui.Color.mix_srgb(bg, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.07) } else { ui.Color.mix_srgb(bg, black, 0.02) }
-        accent: ui.Color.from_rgb(0x0A84FF, 1.0)
+        accent: ui.Color.from_rgb(0xDC1F3A, 1.0)
+        // The accent for text and small symbols, which need more contrast.
+        spot: shade(dark, 0xC0182F, 0xFF4258)
         bell: shade(dark, 0xFF9500, 0xFF9F0A)
         red: shade(dark, 0xFF3B30, 0xFF453A)
         green: shade(dark, 0x34C759, 0x30D158)
@@ -130,7 +132,8 @@ fn draw_panes(w: Win, l: Look, mut v: ui.View<Msg>) {
         let .Some(here) = w.pane_index(p.pane) else { continue }
         if w.veil is .Some(c) && panes.len() > 1 && p.pane != w.focused() && w.veil_share > 0.0 { over(p.pane, "veil", p.rect, 0.0, 0.0, p.rect.w, p.rect.h, glass(paint(c, 1.0), w.veil_share), above, mut v) }
         if w.panes[here].progress is .Some((state, share)) {
-            let ink = match state { .Error => ui.Color.srgb(255u8, 69u8, 58u8, 1.0), .Paused => ui.Color.srgb(255u8, 159u8, 10u8, 1.0), _ => l.accent }
+            // Not the accent: a red bar means an error.
+            let ink = match state { .Error => ui.Color.srgb(255u8, 69u8, 58u8, 1.0), .Paused => ui.Color.srgb(255u8, 159u8, 10u8, 1.0), _ => l.ink }
             let (from, to): (f32, f32) = if state == .Indeterminate { (std.num.max(w.spin * 1.3 - 0.3, 0.0), std.num.min(w.spin * 1.3, 1.0)) } else { (0.0, share.to_f32() / 100.0) }
             if to > from { over(p.pane, "progress", p.rect, from * p.rect.w, 0.0, (to - from) * p.rect.w, 2.0, ink, above, mut v) }
         }
@@ -155,7 +158,7 @@ fn draw_panes(w: Win, l: Look, mut v: ui.View<Msg>) {
             v.stack_at("badges", p.pane, ui.Box { w: .Fill, h: .Fill, style: above, pad: ui.Insets { left: p.rect.x, top: p.rect.y + EDGE } }) { mut v =>
                 v.row("line", ui.Box { w: pt(p.rect.w), h: pt(24.0), gap: 6.0, justify: .End, align: .Center, pad: ui.Insets { right: EDGE } }) { mut v =>
                     if still { note(l, "Read-only", mut v) }
-                    if locked { badge(l, "locked", "lock.shield.fill", "", l.accent, mut v) }
+                    if locked { badge(l, "locked", "lock.shield.fill", "", l.spot, mut v) }
                 }
             }
         }
@@ -277,7 +280,7 @@ fn link(l: Look, key: str, label: str, move msg: Msg, mut v: ui.View<Msg>) {
     v.row(key, ui.Box { w: .Hug, h: pt(14.0), align: .Center }) { mut v =>
         v.on_click(move msg)
         v.describe_click_label(label)
-        v.text("label", label, words(mut v, l.accent, 10.0, ui.FACE_REGULAR))
+        v.text("label", label, words(mut v, l.spot, 10.0, ui.FACE_REGULAR))
     }
 }
 
@@ -333,7 +336,7 @@ fn draw_entry(l: Look, e: Entry, i: u64, chosen: bool, mut v: ui.View<Msg>) {
         if !e.icon.is_empty() { v.icon("app", e.icon, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } }) }
         if e.color != .None { v.rect("dot", ui.Box.fixed(9.0, 9.0).with_style(v.style(ui.Style { bg: .Some(swatch(e.color, l)), corners: .Circle }))) }
         v.text_box("label", e.label, .Fill, pt(16.0), words(mut v, if e.enabled { l.ink } else { l.faint }, 13.0, ui.FACE_REGULAR))
-        if e.on { sym(mut v, "on", "checkmark", 12.0, 10.0, 2u8, .Color { color: l.accent }) }
+        if e.on { sym(mut v, "on", "checkmark", 12.0, 10.0, 2u8, .Color { color: l.spot }) }
         if !e.sub.is_empty() { sym(mut v, "more", "chevron.right", 10.0, 8.0, 2u8, .Color { color: l.quiet }) } else if !e.hint.is_empty() { v.text("hint", e.hint, words(mut v, l.faint, 11.5, ui.FACE_REGULAR)) }
     }
 }
@@ -392,7 +395,7 @@ fn marked(l: Look, key: str, text: str, parts: [(u64, u64)], size: f32, face: u8
         for i in 0..parts.len() {
             let (from, to) = parts[i]
             if from > done { v.text("plain$i", text[done..from], words(mut v, ink, size, face)) }
-            v.text("hit$i", text[from..to], words(mut v, l.accent, size, ui.FACE_BOLD))
+            v.text("hit$i", text[from..to], words(mut v, l.spot, size, ui.FACE_BOLD))
             done = to
         }
         if done < text.len() { v.text("rest", text[done..text.len()], words(mut v, ink, size, face)) }
@@ -405,16 +408,16 @@ fn draw_command(l: Look, e: Entry, k: u64, chosen: bool, typed: str, mut v: ui.V
         v.on_click(Msg.PickAt(k))
         v.describe_click_label(e.label)
         if e.color != .None { v.rect("dot", ui.Box.fixed(8.0, 8.0).with_style(v.style(ui.Style { bg: .Some(swatch(e.color, l)), corners: .Circle }))) }
-        if !e.icon.is_empty() { sym(mut v, "icon", e.icon, 14.0, 12.0, 1u8, .Color { color: if e.strong { l.accent } else { l.quiet } }) }
+        if !e.icon.is_empty() { sym(mut v, "icon", e.icon, 14.0, 12.0, 1u8, .Color { color: if e.strong { l.spot } else { l.quiet } }) }
         v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
             let parts = matched(e.label, typed)
             let below = if parts.is_empty() { matched(e.detail, typed) } else { Vec<(u64, u64)>.new() }
             marked(l, "label", e.label, parts, 13.0, if e.strong { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, l.ink, mut v)
             if !e.detail.is_empty() { marked(l, "detail", e.detail, below, 10.0, ui.FACE_REGULAR, l.quiet, mut v) }
         }
-        if e.on { sym(mut v, "on", "checkmark", 12.0, 10.0, 2u8, .Color { color: l.accent }) }
+        if e.on { sym(mut v, "on", "checkmark", 12.0, 10.0, 2u8, .Color { color: l.spot }) }
         if !e.badge.is_empty() {
-            v.row("badge", ui.Box { w: .Hug, h: pt(18.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(l.panel, l.accent, 0.15)), corners: .Capsule }) }) { mut v => v.text("text", e.badge, words(mut v, l.accent, 10.0, ui.FACE_MEDIUM)) }
+            v.row("badge", ui.Box { w: .Hug, h: pt(18.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(l.panel, l.accent, 0.15)), corners: .Capsule }) }) { mut v => v.text("text", e.badge, words(mut v, l.spot, 10.0, ui.FACE_MEDIUM)) }
         }
         if !e.hint.is_empty() { v.text("hint", e.hint, words(mut v, l.quiet, 13.0, ui.FACE_REGULAR)) }
     }

@@ -73,7 +73,7 @@ fn draw_title(w: Win, l: Look, mut v: ui.View<Msg>) {
                 v.row("unzoom", ui.Box { w: pt(20.0), h: pt(20.0), align: .Center, justify: .Center }) { mut v =>
                     v.on_click(Msg.Do(.Zoom))
                     v.describe_click_label("Reset Zoom")
-                    sym(mut v, "icon", "arrow.down.right.and.arrow.up.left", 20.0, 11.0, 1u8, .Color { color: l.accent })
+                    sym(mut v, "icon", "arrow.down.right.and.arrow.up.left", 20.0, 11.0, 1u8, .Color { color: l.spot })
                 }
             }
             if w.focus_folder().is_some() { draw_opener(w, l, mut v) }
@@ -169,6 +169,7 @@ fn draw_sidebar(w: Win, l: Look, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            if w.has_street() { draw_street(w, l, mut v) }
             draw_footer(w, l, mut v)
         }
         v.rect("edge", ui.Box { w: pt(1.0), h: .Fill, style: edge })
@@ -558,7 +559,7 @@ fn pill_look(u: Update, l: Look) -> (ui.Color, ui.Color, str) {
     let card = ui.Color.mix_srgb(l.bg, l.ink, 0.1)
     match u {
         .Found { .. } => (l.accent, white, "shippingbox.fill")
-        .UpToDate { .. } => (ui.Color.from_rgb(0x05457F, 1.0), white, "info.circle")
+        .UpToDate { .. } => (card, l.ink, "info.circle")
         .Failed { .. } => (ui.Color.mix_srgb(l.bg, l.bell, 0.2), l.bell, "exclamationmark.triangle.fill")
         .Ready { .. } => (card, l.ink, "power.circle")
         .Preparing(_) => (card, l.ink, "shippingbox")

@@ -1,0 +1,43 @@
+namespace bungur
+
+/// Row `row` of the street with everything on it.
+fn whole_row(s: Sketch, row: u64) -> str {
+    let out: Vec<u8> = []
+    for x in 0..s.cols { out.push(s.letters[row * s.cols + x]) }
+    std.text.from_utf8_lossy(out)
+}
+
+test "the bus stays in place while its wheels turn and the road moves" {
+    let a = street(40, 0)
+    let b = street(40, 1)
+    for s in [street(40, 0), street(40, 1), street(40, 777)] {
+        assert whole_row(s, 8).contains("B U N G U R") && whole_row(s, 6).contains("[  ][  ]")
+        assert whole_row(s, 8).find("B U N G U R")? == whole_row(a, 8).find("B U N G U R")?
+    }
+    assert whole_row(a, 9).contains("(|)") && whole_row(b, 9).contains("(/)")
+    assert whole_row(a, 10) != whole_row(b, 10)
+}
+
+test "every picture fits any sidebar" {
+    for cols in [20u64, 29, 37, 90, 200] { for frame in [0u64, 5, 96, 1000, 4_000_000_000] { assert street(cols, frame).letters.len() == cols * STREET_ROWS } }
+    let w: u64 = 0
+    for (wide, tall) in HOUSES { w += wide; assert tall < GROUND }
+    assert w == HOUSES_W
+    for line in BUS { assert line.len() == BUS_W }
+}
+
+test "the street gives way to tabs, other windows and the setting" {
+    let w = Win { id: 1, w: 800.0, h: 600.0, chip: (0.0, 0.0), tabs: three() }
+    assert w.has_street() && w.drives()
+    w.active = false
+    assert w.has_street() && !w.drives()
+    w.active = true
+    w.shared.calm = true
+    assert w.has_street() && !w.drives()
+    w.shared.calm = false
+    w.h = 300.0
+    assert !w.has_street()
+    w.h = 600.0
+    w.shared.street = false
+    assert !w.has_street()
+}

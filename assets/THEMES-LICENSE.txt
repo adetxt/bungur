@@ -1,6 +1,6 @@
 assets/themes.txt packs the colour themes of the iTerm2-Color-Schemes collection
-(https://github.com/mbadolato/iTerm2-Color-Schemes), plus the "Angelly Dark" and
-"Angelly Light" themes from Angelly. The collection is under this licence:
+(https://github.com/mbadolato/iTerm2-Color-Schemes), plus Bungur's own
+"Bungur Dark" and "Bungur Light". The collection is under this licence:
 
 MIT License
 

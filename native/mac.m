@@ -214,7 +214,8 @@ int32_t bungur_mac_secure(int32_t on) {
 int32_t bungur_mac_state(void) {
     NSWindow *w = key_window();
     return (NSApp.isActive ? 1 : 0) | (w.level == NSFloatingWindowLevel ? 2 : 0)
-        | ((w.styleMask & NSWindowStyleMaskFullScreen) ? 4 : 0) | (g_secure_held ? 8 : 0);
+        | ((w.styleMask & NSWindowStyleMaskFullScreen) ? 4 : 0) | (g_secure_held ? 8 : 0)
+        | (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || NSProcessInfo.processInfo.lowPowerModeEnabled ? 16 : 0);
 }
 
 // MARK: menus

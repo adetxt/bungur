@@ -54,6 +54,8 @@ pub fn App.event(mut a: App, mut conns: Conns, li: u64, ev: ui.engine.HostEvent)
         }
         ui.engine.EV_FOCUS | ui.engine.EV_BLUR => {
             a.lives[li].win.active = ev.kind == ui.engine.EV_FOCUS
+            // Less motion may have been asked for while another app was in front.
+            if a.shared.calm != mac_is(CALM) { a.stale = true }
             a.unhover(li)
             if ev.kind == ui.engine.EV_FOCUS { a.lives[li].had_keys = true } else {
                 a.keys.reset()
@@ -713,6 +715,7 @@ fn App.show(mut a: App, li: u64) needs { ui.WindowHost, std.sys.Clock, Mac } {
         if a.lives[li].win.panes[p].size_until != 0 && now >= a.lives[li].win.panes[p].size_until { a.lives[li].win.panes[p].size_until = 0; a.lives[li].win.panes[p].size_note = ""; a.lives[li].dirty = true }
         if a.lives[li].win.panes[p].progress is .Some((state, _)) && state == .Indeterminate && now - a.lives[li].spun_at >= 33_000_000 { a.lives[li].spun_at = now; a.lives[li].dirty = true }
     }
+    if now - a.lives[li].drove_at >= STREET_STEP && a.lives[li].win.drives() { a.lives[li].drove_at = now; a.lives[li].win.street += 1; a.lives[li].dirty = true }
     let title = if !a.cfg.fixed_title.is_empty() { a.cfg.fixed_title.clone() } else { a.lives[li].win.full_title() }
     if a.cfg.bell.title && !a.lives[li].win.tabs.items.is_empty() && a.lives[li].win.tab_bell(a.lives[li].win.tabs.selected) { title = "🔔 $title" }
     if title != a.lives[li].title {
@@ -788,6 +791,7 @@ fn App.sleep_for(a: App) -> u64 needs { std.sys.Clock } {
         if l.dirty || l.sh.has_pending_submit() { return 0 }
         if l.scene.wants_frame_now() { best = std.num.min(best, 8) }
         if l.win.fading() { best = std.num.min(best, 8) }
+        if l.win.drives() { best = std.num.min(best, until(l.drove_at + STREET_STEP, now)) }
         if l.hover.left != 0 { best = std.num.min(best, until(l.hover.left + LEAVE_NS, now)) }
         if !l.hover.spent && (l.hover.tab != 0 || !l.hover.text.is_empty()) && l.win.card is .None && l.win.tip is .None { best = std.num.min(best, until(l.hover.since + HOVER_NS, now)) }
         if l.scene.next_deadline_ns() is .Some(at) { best = std.num.min(best, until(at, now)) }
