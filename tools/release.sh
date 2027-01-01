@@ -1,7 +1,8 @@
 #!/bin/sh
-# Makes the disk image people download, from build/Bungur.app. Prints its path.
+# Makes the disk images people download, one for Apple chips and one for Intel Macs, from the apps that
+# tools/bundle.sh and tools/bundle.sh --intel build. Prints their paths.
 #
-# Usage: tools/release.sh            an image for this Mac, signed as the bundle is
+# Usage: tools/release.sh            images for this Mac, signed as the apps are
 #        tools/release.sh --notarize  signed with a Developer ID and notarized by Apple
 #
 # SIGN_IDENTITY   codesign identity (default: the only "Developer ID Application" certificate)
@@ -9,12 +10,12 @@
 # KEYCHAIN        keychain that holds both (default: the ones macOS looks in)
 set -eu
 cd "$(dirname "$0")/.."
-app=build/Bungur.app
-[ -d "$app" ] || { echo "there is no $app: run tools/bundle.sh first" >&2; exit 1; }
+for app in build/Bungur.app build/intel/Bungur.app; do
+    [ -d "$app" ] || { echo "there is no $app: run tools/bundle.sh and tools/bundle.sh --intel first" >&2; exit 1; }
+done
 identity=${SIGN_IDENTITY:-Developer ID Application}
 profile=${NOTARY_PROFILE:-bungur-notary}
-version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")
-dmg=dist/Bungur-$version.dmg
+version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' build/Bungur.app/Contents/Info.plist)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mode=${1:-}
@@ -36,39 +37,55 @@ notarize() {
     fi
 }
 
-if [ "$mode" = --notarize ]; then
-    for lib in "$app"/Contents/Frameworks/*.dylib; do [ -e "$lib" ] && sign "$lib"; done
-    sign --entitlements packaging/macos/Bungur.entitlements "$app"
-    codesign --verify --deep --strict "$app" >&2
-    ditto -c -k --keepParent "$app" "$work/app.zip"
-    notarize "$work/app.zip"
-    xcrun stapler staple "$app" >&2
-fi
+# Makes the image of the app $1 for the chip $2, "apple" or "intel": the updater and Homebrew look for these names.
+image() {
+    app=$1
+    dmg=dist/Bungur-$version-$2.dmg
+    if [ "$mode" = --notarize ]; then
+        for lib in "$app"/Contents/Frameworks/*.dylib; do [ -e "$lib" ] && sign "$lib"; done
+        sign --entitlements packaging/macos/Bungur.entitlements "$app"
+        codesign --verify --deep --strict "$app" >&2
+        ditto -c -k --keepParent "$app" "$work/$2.zip"
+        notarize "$work/$2.zip"
+        xcrun stapler staple "$app" >&2
+    fi
+    mkdir "$work/$2"
+    ditto "$app" "$work/$2/Bungur.app"
+    ln -s /Applications "$work/$2/Applications"
+    rm -f "$dmg"
+    hdiutil create -quiet -volname Bungur -srcfolder "$work/$2" -fs HFS+ -format ULMO "$dmg"
+    if [ "$mode" = --notarize ]; then
+        sign "$dmg"
+        notarize "$dmg"
+        xcrun stapler staple "$dmg" >&2
+        spctl --assess --type execute "$app" >&2
+    fi
+    (cd dist && shasum -a 256 "${dmg#dist/}" > "${dmg#dist/}.sha256")
+    echo "$dmg"
+}
 
-mkdir -p dist "$work/image"
-ditto "$app" "$work/image/Bungur.app"
-ln -s /Applications "$work/image/Applications"
-rm -f "$dmg"
-hdiutil create -quiet -volname Bungur -srcfolder "$work/image" -fs HFS+ -format UDZO "$dmg"
+mkdir -p dist
+image build/Bungur.app apple
+image build/intel/Bungur.app intel
 
 if [ "$mode" = --notarize ]; then
-    sign "$dmg"
-    notarize "$dmg"
-    xcrun stapler staple "$dmg" >&2
-    spctl --assess --type execute "$app" >&2
+    sum() { cut -d' ' -f1 "dist/Bungur-$version-$1.dmg.sha256"; }
     # What Homebrew needs to install this version.
     cat > dist/bungur.rb <<CASK
 cask "bungur" do
-  version "$version"
-  sha256 "$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+  arch arm: "apple", intel: "intel"
 
-  url "https://github.com/adetxt/bungur/releases/download/v#{version}/Bungur-#{version}.dmg"
+  version "$version"
+  sha256 arm:   "$(sum apple)",
+         intel: "$(sum intel)"
+
+  url "https://github.com/adetxt/bungur/releases/download/v#{version}/Bungur-#{version}-#{arch}.dmg"
   name "Bungur"
   desc "Terminal emulator"
   homepage "https://github.com/adetxt/bungur"
 
   auto_updates true
-  depends_on macos: :sequoia
+  depends_on macos: ">= :sequoia"
 
   app "Bungur.app"
 
@@ -81,5 +98,3 @@ cask "bungur" do
 end
 CASK
 fi
-(cd dist && shasum -a 256 "Bungur-$version.dmg" > "Bungur-$version.dmg.sha256")
-echo "$dmg"

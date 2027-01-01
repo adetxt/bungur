@@ -14,7 +14,7 @@ Everything else is in `src/`, except for what only the system's own languages ca
 
 ```sh
 blood check && blood lint && blood test
-tools/bundle.sh          # makes build/Bungur.app
+tools/bundle.sh          # makes build/Bungur.app, for Apple chips
 ```
 
 Building needs a Mac with macOS 15, Blood 0.0.28 and Clang 16 or later. The Shortcuts actions also need Xcode;
@@ -22,13 +22,14 @@ without it the app is built without them. More scripts:
 
 | Command | Makes |
 |---|---|
-| `tools/bundle.sh --universal` | an app that also runs on Intel Macs |
-| `tools/release.sh` | `dist/Bungur-VERSION.dmg`; `--notarize` signs it with your Developer ID and has Apple check it |
+| `tools/bundle.sh --intel` | `build/intel/Bungur.app`, for Intel Macs |
+| `tools/release.sh` | `dist/Bungur-VERSION-apple.dmg` and `-intel.dmg` from both apps; `--notarize` signs them with your Developer ID and has Apple check them |
 | `tools/package-linux.sh --deb --appimage` | Linux packages, run on Linux or with `packaging/linux/Dockerfile` |
 
-Updates come from the GitHub releases of `adetxt/bungur`, each with the `.dmg` and its `.sha256` file. Pushing a tag such
-as `v0.1.0` makes one: `.github/workflows/release.yml` lists the signing secrets it needs. The release also gets
-`bungur.rb`, the file for a Homebrew tap.
+Updates come from the GitHub releases of `adetxt/bungur`, each with a `.dmg` for Apple chips, one for Intel Macs and
+their `.sha256` files; the app picks the one for its Mac. Pushing a tag such as `v0.1.0` makes one:
+`.github/workflows/release.yml` lists the signing secrets it needs. The release also gets `bungur.rb`, the file for a
+Homebrew tap.
 
 ## Use
 
@@ -102,7 +103,8 @@ Supported keys:
 
 `window-padding-x` and `window-padding-y` take one value, or two as in `4,8` for the two sides.
 
-Icons that the chosen font lacks come from JetBrains Mono Nerd Font in `assets/fonts`.
+Icons that the chosen font lacks come from JetBrains Mono Nerd Font in `assets/fonts`, cut down to its icons with
+`tools/icon-font.py`.
 
 A terminal that drops down from the top of the screen, from any app:
 

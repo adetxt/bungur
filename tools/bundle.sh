@@ -1,26 +1,30 @@
 #!/bin/sh
-# Builds build/Bungur.app from the release binary. Usage: tools/bundle.sh [--universal], which also runs on Intel Macs
+# Builds Bungur.app for one kind of Mac.
+#
+# Usage: tools/bundle.sh          build/Bungur.app, for Apple chips
+#        tools/bundle.sh --intel  build/intel/Bungur.app, for Intel Macs; may run at the same time as the other
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
-app=build/Bungur.app
+case ${1:-} in
+    "") out=build arch=arm64 ;;
+    --intel) out=build/intel arch=x86_64 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+esac
+app=$out/Bungur.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # The Swift part takes a while, so both compilers run at once.
-tools/shortcuts.sh "$app" "${1:-}" &
+tools/shortcuts.sh "$app" $arch &
 swift=$!
-blood build bungur.main -o build/bungur
-if [ "${1:-}" = --universal ]; then
-    blood build bungur.main --target x86_64-apple-darwin -o build/bungur-x86_64
-    mv build/bungur build/bungur-arm64
-    lipo -create -output build/bungur build/bungur-arm64 build/bungur-x86_64
-fi
-cp build/bungur "$app/Contents/MacOS/bungur"
+# Optimized for size: 43% smaller, and text still shows within about a tenth of the fastest build's time.
+blood build bungur.main --opt z --lto full --target $arch-apple-darwin -o $out/bungur
+cp $out/bungur "$app/Contents/MacOS/bungur"
 cp assets/themes.txt assets/THEMES-LICENSE.txt assets/icon.png native/Bungur.sdef "$app/Contents/Resources/"
 cp -R assets/quota "$app/Contents/Resources/quota"
 cp -R assets/fonts "$app/Contents/Resources/fonts"
 
-icons=build/Bungur.iconset
+icons=$out/Bungur.iconset
 rm -rf "$icons"
 mkdir -p "$icons"
 for n in 16 32 128 256 512; do

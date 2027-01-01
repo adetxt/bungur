@@ -10,24 +10,32 @@ test "versions compare by their numbers, and letters come first" {
 
 fn answer(body: str) -> Reply { Reply { status: 200u32, body: std.bytes.of_str(body) } }
 
-const LATEST: str = "{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://github.com/o/r\",\"published_at\":\"2026-01-02T03:04:05Z\",\"assets\":[{\"name\":\"Bungur.dmg.sha256\",\"browser_download_url\":\"https://x/s\"},{\"name\":\"Bungur.dmg\",\"browser_download_url\":\"https://x/p\",\"size\":4300000}]}"
+const LATEST: str = "{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://github.com/o/r\",\"published_at\":\"2026-01-02T03:04:05Z\",\"assets\":[{\"name\":\"B-intel.dmg\",\"browser_download_url\":\"https://x/i\",\"size\":3100000},{\"name\":\"B-intel.dmg.sha256\",\"browser_download_url\":\"https://x/is\"},{\"name\":\"B-apple.dmg.sha256\",\"browser_download_url\":\"https://x/s\"},{\"name\":\"B-apple.dmg\",\"browser_download_url\":\"https://x/p\",\"size\":4300000}]}"
 
 test "a newer release is found with its package and checksum" {
-    let .Ok(.Some(r)) = read_release(answer(LATEST), "0.1.0") else { assert false; return }
+    let .Ok(.Some(r)) = read_release(answer(LATEST), "0.1.0", APPLE_PACKAGE) else { assert false; return }
     assert r.version == "0.2.0" && r.published == 1_767_323_045
-    assert r.package == .Some(Asset { name: "Bungur.dmg", url: "https://x/p", size: 4_300_000 })
-    assert r.checksum is .Some(_)
+    assert r.package == .Some(Asset { name: "B-apple.dmg", url: "https://x/p", size: 4_300_000 })
+    assert r.checksum == .Some(Asset { name: "B-apple.dmg.sha256", url: "https://x/s" })
     assert (Update.Downloading { release: r, got: 2_150_000 }).text() == "Downloading: 50%"
-    assert read_release(answer(LATEST), "0.2.0") == .Ok(.None)
+    assert read_release(answer(LATEST), "0.2.0", APPLE_PACKAGE) == .Ok(.None)
+}
+
+test "each chip gets its own package, and never the other one" {
+    let .Ok(.Some(r)) = read_release(answer(LATEST), "0.1.0", INTEL_PACKAGE) else { assert false; return }
+    assert r.package == .Some(Asset { name: "B-intel.dmg", url: "https://x/i", size: 3_100_000 })
+    assert r.checksum == .Some(Asset { name: "B-intel.dmg.sha256", url: "https://x/is" })
+    let apple_only = "{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[{\"name\":\"B-apple.dmg\",\"browser_download_url\":\"https://x\"}]}"
+    assert read_release(answer(apple_only), "0.1.0", INTEL_PACKAGE).is_err()
 }
 
 test "releases that are not offered" {
-    assert read_release(Reply { status: 404u32 }, "0.1.0") == .Ok(.None)
-    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"draft\":true}"), "0.1.0") == .Ok(.None)
-    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[]}"), "0.1.0").is_err()
-    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[{\"name\":\"../a.dmg\",\"browser_download_url\":\"https://x\"}]}"), "0.1.0").is_err()
-    assert read_release(answer("nope"), "0.1.0").is_err()
-    assert read_release(Reply { status: 429u32 }, "0.1.0") == .Err("GitHub is limiting update checks right now. Try again later.")
+    assert read_release(Reply { status: 404u32 }, "0.1.0", APPLE_PACKAGE) == .Ok(.None)
+    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"draft\":true}"), "0.1.0", APPLE_PACKAGE) == .Ok(.None)
+    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[]}"), "0.1.0", APPLE_PACKAGE).is_err()
+    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[{\"name\":\"../a-apple.dmg\",\"browser_download_url\":\"https://x\"}]}"), "0.1.0", APPLE_PACKAGE).is_err()
+    assert read_release(answer("nope"), "0.1.0", APPLE_PACKAGE).is_err()
+    assert read_release(Reply { status: 429u32 }, "0.1.0", APPLE_PACKAGE) == .Err("GitHub is limiting update checks right now. Try again later.")
 }
 
 test "checksums" {

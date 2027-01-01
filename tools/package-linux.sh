@@ -36,11 +36,12 @@ if [ -z "$binary" ]; then
     printf '#!/bin/sh\nexec clang -DUI_LINUX_HAS_WGPU=1 -I"%s/include" -L"%s/lib" "-Wl,-rpath,\\$ORIGIN/../lib/bungur" "$@"\n' "$wgpu" "$wgpu" > build/wgpu-clang
     chmod +x build/wgpu-clang
     # "generic" keeps the program from needing the builder's own processor.
-    BLOOD_CC="$PWD/build/wgpu-clang" BLOOD_CPU=${BLOOD_CPU:-generic} blood build bungur.main -o build/bungur-linux
+    BLOOD_CC="$PWD/build/wgpu-clang" BLOOD_CPU=${BLOOD_CPU:-generic} blood build bungur.main --opt z --lto full -o build/bungur-linux
     binary=build/bungur-linux
 fi
 install -m 755 "$binary" "$usr/bin/bungur"
 install -m 644 "$wgpu/lib/libwgpu_native.so" "$usr/lib/bungur/"
+strip --strip-unneeded "$usr/lib/bungur/libwgpu_native.so"
 install -m 644 assets/themes.txt assets/THEMES-LICENSE.txt assets/icon.png "$usr/share/bungur/"
 cp -R assets/quota "$usr/share/bungur/quota"
 cp -R assets/fonts "$usr/share/bungur/fonts"
