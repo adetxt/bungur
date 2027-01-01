@@ -38,7 +38,7 @@ Written in [Blood](https://github.com/anomalyco/blood). The Mac app is 6.4 MB.
 
 ## Install
 
-Packaged files for Mac and Linux will appear on the [releases page](https://github.com/adetxt/bungur/releases):
+Download the file for your computer from the [latest release](https://github.com/adetxt/bungur/releases/latest):
 
 | Your computer | File |
 |---|---|
@@ -46,6 +46,9 @@ Packaged files for Mac and Linux will appear on the [releases page](https://gith
 | Mac with an Intel chip, macOS 15 or later | `Bungur-VERSION-intel.dmg` |
 | Debian 13, Ubuntu 24.04 or later | `bungur_VERSION_amd64.deb` or `bungur_VERSION_arm64.deb` |
 | Other Linux with glibc 2.38 or later | `Bungur-x86_64.AppImage` or `Bungur-aarch64.AppImage` |
+
+The Mac app is not notarized by Apple yet, so macOS blocks it the first time. Try to open it once, then go to System Settings,
+Privacy & Security, and choose Open Anyway.
 
 ### From source, on a Mac
 
