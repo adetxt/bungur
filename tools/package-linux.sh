@@ -64,7 +64,7 @@ Section: x11
 Priority: optional
 Architecture: $debarch
 Maintainer: Bungur
-Depends: libc6, libwayland-client0, libxkbcommon0, libxcb1, libxcb-randr0, libfreetype6, libharfbuzz0b, libfontconfig1, libdbus-1-3, libvulkan1
+Depends: libc6 (>= 2.38), libwayland-client0, libxkbcommon0, libxcb1, libxcb-randr0, libfreetype6, libharfbuzz0b, libfontconfig1, libdbus-1-3, libvulkan1
 Recommends: xdg-utils, libnotify-bin, zenity | kdialog, curl, git
 Description: A fast, native terminal emulator
 CONTROL

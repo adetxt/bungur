@@ -1,0 +1,6 @@
+// The website: `npx wrangler deploy` puts the folder `site` on Cloudflare.
+{
+  "name": "bungur",
+  "compatibility_date": "2026-12-17",
+  "assets": { "directory": "site", "not_found_handling": "404-page" }
+}

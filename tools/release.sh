@@ -82,7 +82,7 @@ cask "bungur" do
   url "https://github.com/adetxt/bungur/releases/download/v#{version}/Bungur-#{version}-#{arch}.dmg"
   name "Bungur"
   desc "Terminal emulator"
-  homepage "https://github.com/adetxt/bungur"
+  homepage "https://bungur.kvcing.workers.dev"
 
   auto_updates true
   depends_on macos: ">= :sequoia"

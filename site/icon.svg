@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- The front of a city bus, with a prompt on its windscreen. tools/icon.sh turns this into icon.png.
+       Flat colours on purpose: gradients make the picture ten times as large. -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#3a3132"/>
+  <rect x="106" y="106" width="812" height="812" rx="180" fill="#171314"/>
+
+  <!-- tyres -->
+  <path d="M272 800h104v38q0 14-14 14h-76q-14 0-14-14zM648 800h104v38q0 14-14 14h-76q-14 0-14-14z" fill="#000"/>
+
+  <!-- mirrors: the arm, then the housing -->
+  <path d="M260 258h-54q-30 0-30 30v40" fill="none" stroke="#5a4f50" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M764 296h50q28 0 28 28v20" fill="none" stroke="#5a4f50" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="140" y="308" width="68" height="130" rx="26" fill="#dc1f3a"/>
+  <rect x="812" y="336" width="62" height="112" rx="24" fill="#dc1f3a"/>
+
+  <!-- body, lit along the roof, and the bumper -->
+  <path d="M298 186H726Q770 186 774 230L804 560V774Q804 816 762 816H262Q220 816 220 774V560L250 230Q254 186 298 186Z" fill="#dc1f3a"/>
+  <path d="M298 186H726Q770 186 774 230L775 242Q770 200 726 200H298Q254 200 249 242L250 230Q254 186 298 186Z" fill="#ff5a6d"/>
+  <path d="M220 736Q512 784 804 736V774Q804 816 762 816H262Q220 816 220 774Z" fill="#8e0f22"/>
+
+  <!-- glass -->
+  <path d="M308 212H716Q746 212 748 242L772 588Q512 632 252 588L276 242Q278 212 308 212Z" fill="#0c0a0a"/>
+  <!-- destination sign -->
+  <rect x="342" y="234" width="340" height="48" rx="12" fill="#2f2728"/>
+  <path d="M372 258h96M490 258h34M546 258h106" stroke="#ff4258" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- prompt -->
+  <path d="M376 352L486 448L376 544" fill="none" stroke="#fff3ec" stroke-width="54" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M540 544H654" stroke="#ff4258" stroke-width="54" stroke-linecap="round"/>
+
+  <!-- headlights and plate -->
+  <path d="M244 650Q320 654 364 722Q318 730 260 719Q244 716 244 700Z" fill="#fff3ec"/>
+  <path d="M780 650Q704 654 660 722Q706 730 764 719Q780 716 780 700Z" fill="#fff3ec"/>
+  <rect x="440" y="712" width="144" height="44" rx="9" fill="#fff3ec"/>
+</svg>

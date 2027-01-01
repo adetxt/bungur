@@ -1,0 +1,147 @@
+/* Colours are those of the app's own themes, Bungur Dark and Bungur Light. Headings use Departure Mono because its
+   square dots look like a bus's destination sign; it is drawn on an 11 px grid, so its sizes are multiples of 11. */
+@font-face { font-family: "Departure Mono"; src: url(fonts/departure-mono.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: "Spline Sans Mono"; src: url(fonts/spline-sans-mono.woff2) format("woff2"); font-weight: 300 700; font-display: swap }
+
+:root {
+  color-scheme: dark;
+  --bg: #0c0c0c; --panel: #151213; --ink: #e6e6e6; --dim: #a39c9d; --line: #2b2627;
+  --red: #dc1f3a; --red-text: #ff4258; --far: #4a4445; --near: #8b8384; --select: #4b1a26;
+}
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fbf8f6; --panel: #f2ece9; --ink: #1f1a1b; --dim: #655b5d; --line: #ddd3cf;
+  --red: #c9182f; --red-text: #b81029; --far: #c3b8b4; --near: #85797a; --select: #f3c9cf;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+html { scroll-behavior: smooth; scroll-padding-top: 24px; -webkit-text-size-adjust: 100% }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 16px/1.65 "Spline Sans Mono", ui-monospace, Menlo, monospace }
+::selection { background: var(--select); color: var(--ink) }
+.wrap { max-width: 1240px; margin-inline: auto; padding-inline: 20px }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+html:not(.js) [data-needs-js] { display: none }
+
+h1, h2, .brand { font-family: "Departure Mono", ui-monospace, Menlo, monospace; font-weight: 400 }
+h1 { margin: 0; font-size: 33px; line-height: 44px; text-wrap: balance }
+h2 { margin: 0; font-size: 22px; line-height: 33px; text-wrap: balance }
+h3 { margin: 0; font-size: 16px; font-weight: 600 }
+p { margin: 0; text-wrap: pretty }
+a { color: inherit; text-decoration-color: var(--red-text); text-decoration-thickness: 2px; text-underline-offset: 5px }
+a:hover { color: var(--red-text) }
+code, pre, kbd { font: inherit }
+p code, dd code { color: var(--ink); background: var(--panel); padding: 1px 5px; overflow-wrap: anywhere }
+button { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; padding: 0; cursor: pointer }
+:focus-visible { outline: 2px solid var(--red-text); outline-offset: 3px }
+main:focus { outline: none }
+.skip { position: absolute; left: 20px; top: -60px; z-index: 2; padding: 10px 16px; background: var(--bg) }
+.skip:focus { top: 12px }
+
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 28px; padding-block: 16px }
+.brand { display: flex; align-items: center; gap: 12px; min-height: 44px; margin-right: auto; font-size: 22px; text-decoration: none }
+nav { order: 1; flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0 16px; font-size: 15px }
+nav a { display: flex; align-items: center; min-height: 44px; text-decoration: none }
+nav a:hover { text-decoration: underline; text-decoration-color: var(--red-text); text-decoration-thickness: 2px }
+.switch { display: inline-flex; border: 1px solid var(--line) }
+.switch button { min-height: 44px; padding-inline: 14px; color: var(--dim) }
+.switch button:hover { color: var(--ink) }
+.switch button[aria-pressed="true"] { background: var(--ink); color: var(--bg) }
+
+.hero { padding-block: 40px 28px; display: grid; gap: 28px }
+.plate { display: inline-block; padding: 0 .3em; background: var(--red); color: #fff; white-space: nowrap }
+.hero-side { display: grid; gap: 24px; align-content: end }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px }
+.button { display: inline-flex; align-items: center; min-height: 48px; padding-inline: 22px; background: var(--ink); color: var(--bg); font-weight: 600; text-decoration: none }
+.button:hover { background: var(--red); color: #fff }
+.button:active { translate: 0 1px }
+.plain { display: inline-flex; align-items: center; min-height: 44px; text-decoration: underline; text-decoration-color: var(--red-text); text-decoration-thickness: 2px; text-underline-offset: 5px }
+.plain:hover { color: var(--red-text) }
+
+.street { border-block: 1px solid var(--line) }
+.road { --pt: 9px; position: relative; overflow: hidden; height: calc(var(--pt) * 1.17 * 11 + 24px); font-size: var(--pt) }
+.road pre { font-size: inherit; position: absolute; inset: 12px 0 auto 0; margin: 0; line-height: 1.17; font-family: Menlo, "DejaVu Sans Mono", ui-monospace, monospace }
+.road .far { color: var(--far) } .road .near { color: var(--near) } .road .body { color: var(--red-text) } .road .light { color: var(--ink) }
+.road-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 28px; padding-block: 8px; font-size: 14px; color: var(--dim) }
+.road-bar button { color: var(--ink) }
+
+.window { padding-block: 56px 0 }
+.tabs { display: flex; flex-wrap: wrap; gap: 0 28px; margin-bottom: 16px }
+.tabs button { min-height: 44px; color: var(--dim); border-bottom: 3px solid transparent }
+.tabs button:hover { color: var(--ink) }
+.tabs button[aria-selected="true"] { color: var(--ink); border-color: var(--red) }
+figure { margin: 0 }
+figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line) }
+figcaption { max-width: 72ch; margin-top: 14px; color: var(--dim) }
+
+.split { display: grid; gap: 28px; padding-block: 72px 0 }
+.side { display: grid; gap: 12px; align-content: start; justify-items: start }
+.side p { color: var(--dim) }
+.rows { margin: 0 }
+.rows div { display: grid; gap: 4px; padding-block: 18px; border-top: 1px solid var(--line) }
+.rows dt { font-weight: 600 }
+.rows dd { margin: 0; color: var(--dim); max-width: 62ch }
+
+.size { margin-top: 80px }
+.bars { margin-block: 28px 20px; display: grid; gap: 14px }
+.bars > div { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; align-items: center }
+.bar { grid-column: 1 / -1; grid-row: 2; height: 30px }
+.bar i { display: block; height: 100%; min-width: 4px; background: repeating-linear-gradient(-45deg, var(--far) 0 3px, transparent 3px 8px); border: 1px solid var(--near) }
+.ours .bar i { background: var(--red); border-color: var(--red) }
+.ours { font-weight: 600 }
+.w-terminal { width: 3.7% } .w-bungur { width: 6.6% } .w-angelly { width: 100% }
+.note { max-width: 78ch; color: var(--dim); font-size: 14px }
+
+.config { display: grid; gap: 28px; margin-top: 80px; align-items: center }
+.config > div { display: grid; gap: 16px }
+.config p { color: var(--dim) } .config p a { color: var(--ink) }
+pre { margin: 0; overflow-x: auto; font-size: 14px; line-height: 1.9 }
+.config pre, .code { background: var(--panel); border: 1px solid var(--line) }
+.config pre { padding: 24px }
+pre b { font-weight: 400; color: var(--red-text) }
+
+.keys { width: 100%; border-collapse: collapse }
+.keys th, .keys td { padding: 12px 16px 12px 0; border-bottom: 1px solid var(--line); text-align: left; font-weight: 400 }
+.keys thead th { color: var(--dim); font-size: 14px }
+.keys td { white-space: nowrap }
+.js .keys[data-show="mac"] .linux, .js .keys[data-show="linux"] .mac { display: none }
+.js .keys td, .js .keys thead th + th { text-align: right; padding-right: 0 }
+
+.install { margin-top: 80px; display: grid; gap: 20px }
+.install > p { max-width: 72ch; color: var(--dim) } .install > p a { color: var(--ink) }
+.downloads > p + p { margin-top: 8px; color: var(--dim) }
+.downloads ul { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 0 40px }
+.downloads li { border-top: 1px solid var(--line) }
+.downloads a { display: flex; align-items: center; min-height: 52px }
+.build { display: grid; gap: 40px; margin-top: 20px }
+.build > div { display: grid; gap: 12px; align-content: start; min-width: 0 }
+.build p { color: var(--dim) } .build p a { color: var(--ink) }
+.code { display: grid }
+.code pre { padding: 20px 20px 12px }
+.code button { justify-self: start; min-height: 44px; padding-inline: 20px; text-decoration: underline; text-decoration-color: var(--red-text); text-decoration-thickness: 2px; text-underline-offset: 5px }
+.code button:hover { color: var(--red-text) }
+
+.limits ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 14px; color: var(--dim); max-width: 72ch }
+footer { margin-top: 80px; padding-block: 28px 48px; display: grid; gap: 8px; font-size: 14px; color: var(--dim) }
+footer a { color: var(--ink) }
+
+@media (min-width: 700px) {
+  nav { order: 0; flex-basis: auto; gap: 0 24px; font-size: 16px }
+  .road { --pt: 12px }
+  h1 { font-size: 44px; line-height: 55px }
+  .downloads ul, .build { grid-template-columns: 1fr 1fr }
+  .bars > div { grid-template-columns: 190px 1fr 76px }
+  .bar { grid-column: auto; grid-row: auto }
+  .bars [role="cell"] { text-align: right }
+}
+@media (min-width: 960px) {
+  .size, .config, .install, footer { margin-top: 128px }
+  .road { --pt: 15px }
+  .hero { grid-template-columns: 1.35fr 1fr; gap: 64px; padding-block: 64px 48px }
+  h1 { font-size: 55px; line-height: 66px }
+  h2 { font-size: 33px; line-height: 44px }
+  .split { grid-template-columns: 300px 1fr; gap: 64px; padding-block: 120px 0 }
+  .rows div { grid-template-columns: 180px 1fr; gap: 24px }
+  .config { grid-template-columns: 1fr 1.15fr; gap: 64px }
+  footer { grid-template-columns: 1fr 1fr; gap: 64px }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } .button:active { translate: none } }

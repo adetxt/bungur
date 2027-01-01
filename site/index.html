@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bungur, a small terminal for Mac and Linux</title>
+<meta name="description" content="A terminal with a tab sidebar, splits, git worktrees and 821 themes. The Mac app is 6.4 MB. Free, open source and written in Blood.">
+<meta name="theme-color" content="#0c0c0c">
+<link rel="canonical" href="https://bungur.kvcing.workers.dev/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://bungur.kvcing.workers.dev/">
+<meta property="og:title" content="Bungur, a small terminal for Mac and Linux">
+<meta property="og:description" content="Tab sidebar, splits, git worktrees and 821 themes in a 6.4 MB app. Written in Blood.">
+<meta property="og:image" content="https://bungur.kvcing.workers.dev/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Bungur bus, drawn in letters, on a city street at night">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="preload" href="fonts/departure-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/spline-sans-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+<script src="main.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+
+<header class="top wrap">
+  <a class="brand" href="#main"><img src="icon.svg" alt="" width="36" height="36">bungur</a>
+  <nav aria-label="Page">
+    <a href="#features">features</a>
+    <a href="#size">size</a>
+    <a href="#keys">keys</a>
+    <a href="#install">install</a>
+    <a href="https://github.com/adetxt/bungur">github</a>
+  </nav>
+  <div class="switch" role="group" aria-label="Theme" data-needs-js>
+    <button type="button" data-set-theme="dark" aria-pressed="true">dark</button>
+    <button type="button" data-set-theme="light" aria-pressed="false">light</button>
+  </div>
+</header>
+
+<main id="main" tabindex="-1">
+
+<section class="hero wrap">
+  <h1>A terminal with a tab sidebar, in <span class="plate">6.4 MB</span></h1>
+  <div class="hero-side">
+    <p>Bungur keeps tabs, splits and git worktrees in one window on Mac and Linux. It is written in
+    <a href="https://github.com/anomalyco/blood">Blood</a> and reads the Ghostty settings you already have.</p>
+    <p class="actions">
+      <a class="button" href="#install" data-main-action>Build it from source</a>
+      <a class="plain" href="https://github.com/adetxt/bungur">Read the code</a>
+    </p>
+  </div>
+</section>
+
+<section class="street" aria-label="The bus from Bungur's sidebar">
+  <div class="road" aria-hidden="true"></div>
+  <div class="wrap road-bar">
+    <p>This bus also drives under the tabs in the app. <code>sidebar-animation = false</code> sends it back to the depot.</p>
+    <button type="button" class="plain" data-bus data-needs-js>Stop the bus</button>
+  </div>
+</section>
+
+<section class="wrap window" aria-labelledby="window-title">
+  <h2 id="window-title" class="hidden">The app</h2>
+  <div class="tabs" role="tablist" aria-label="Screenshots" data-needs-js>
+    <button type="button" role="tab" id="tab-main" aria-controls="shot" aria-selected="true" data-shot="main">tabs and splits</button>
+    <button type="button" role="tab" id="tab-tree" aria-controls="shot" aria-selected="false" tabindex="-1" data-shot="tree">worktrees</button>
+    <button type="button" role="tab" id="tab-palette" aria-controls="shot" aria-selected="false" tabindex="-1" data-shot="palette">commands</button>
+    <button type="button" role="tab" id="tab-settings" aria-controls="shot" aria-selected="false" tabindex="-1" data-shot="settings">settings</button>
+  </div>
+  <figure id="shot" role="tabpanel" aria-labelledby="tab-main">
+    <img src="shots/main-dark-1240.webp" srcset="shots/main-dark-1240.webp 1240w, shots/main-dark-2480.webp 2480w"
+      sizes="(min-width: 1264px) 1200px, calc(100vw - 40px)" width="1240" height="720" fetchpriority="high"
+      alt="Bungur with a tab, a group of two tabs, and two terminals side by side showing a git diff and a test run">
+    <figcaption>Tabs run down the side, alone or in coloured groups. The title bar shows the branch and how many lines changed.</figcaption>
+  </figure>
+</section>
+
+<section id="features" class="wrap split">
+  <div class="side">
+    <h2>What is on board</h2>
+    <p>The parts that differ from a plain terminal window.</p>
+  </div>
+  <dl class="rows">
+    <div><dt>Tab sidebar</dt><dd>Drag tabs into order, colour them, or put them in groups that fold. Hide the sidebar and the tabs move to the top.</dd></div>
+    <div><dt>Git worktrees</dt><dd>Create a branch in its own folder and open it in a new tab from one panel. Bungur never force-removes a worktree, so uncommitted work stays.</dd></div>
+    <div><dt>Pull requests</dt><dd>The title bar shows whether the branch has one, and if it is open, merged or in conflict.</dd></div>
+    <div><dt>AI usage</dt><dd>Two rings show what is left of your Claude and Codex subscriptions. They use the logins those tools already keep, and a switch in settings turns them off.</dd></div>
+    <div><dt>Quick terminal</dt><dd>On a Mac, one key drops a terminal from the top of the screen over any app.</dd></div>
+    <div><dt>Scripts</dt><dd>Send <code>bungur msg new_tab</code> from a shell. On a Mac, AppleScript and Shortcuts work too.</dd></div>
+    <div><dt>821 themes</dt><dd>Bungur Dark and Bungur Light, plus 819 from iTerm2-Color-Schemes. The switch at the top of this page shows the first two.</dd></div>
+  </dl>
+</section>
+
+<section id="size" class="wrap size">
+  <h2>How much disk does it take?</h2>
+  <div class="bars" role="table" aria-label="Installed size on a Mac with an Apple chip">
+    <div role="row"><span role="rowheader">Terminal.app 2.15</span><span class="bar" aria-hidden="true"><i class="w-terminal"></i></span><span role="cell">3.6 MB</span></div>
+    <div role="row" class="ours"><span role="rowheader">Bungur 0.1.0</span><span class="bar" aria-hidden="true"><i class="w-bungur"></i></span><span role="cell">6.4 MB</span></div>
+    <div role="row"><span role="rowheader">Angelly 0.20.0</span><span class="bar" aria-hidden="true"><i class="w-angelly"></i></span><span role="cell">97 MB</span></div>
+  </div>
+  <p class="note">Measured with <code>du -sk</code> on one Mac. Angelly is the terminal Bungur replaces, by the same author; it holds
+  code for both kinds of Mac, while Bungur has a separate download for each. Apple's Terminal is smaller still.</p>
+</section>
+
+<section id="settings" class="wrap config">
+  <div>
+    <h2>Your Ghostty file works here</h2>
+    <p>Settings are lines of <code>key = value</code>. Bungur reads <code>~/.config/ghostty/config</code> first and its own file after
+    it, and only ever writes to its own. Run <code>bungur --check-config</code> to list any setting it could not use.</p>
+    <p><a href="https://github.com/adetxt/bungur/blob/main/docs/configuration.md">All supported settings</a></p>
+  </div>
+  <pre tabindex="0" aria-label="Example settings"><code><b>theme</b> = light:Bungur Light,dark:Bungur Dark
+<b>font-family</b> = Menlo
+<b>font-size</b> = 13
+<b>window-padding-x</b> = 8
+<b>background-opacity</b> = 0.94
+<b>keybind</b> = super+shift+x=new_split:right
+<b>keybind</b> = global:ctrl+grave_accent=toggle_quick_terminal</code></pre>
+</section>
+
+<section id="keys" class="wrap split">
+  <div class="side">
+    <h2>Keys</h2>
+    <p>The command palette lists every other one.</p>
+    <div class="switch" role="group" aria-label="Keys for" data-needs-js>
+      <button type="button" data-keys="mac" aria-pressed="true">mac</button>
+      <button type="button" data-keys="linux" aria-pressed="false">linux</button>
+    </div>
+  </div>
+  <table class="keys" data-show="mac">
+    <thead><tr><th scope="col">Action</th><th scope="col" class="mac">Mac</th><th scope="col" class="linux">Linux</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Command palette</th><td class="mac"><kbd>⇧⌘P</kbd></td><td class="linux"><kbd>Ctrl+Shift+P</kbd></td></tr>
+      <tr><th scope="row">New tab</th><td class="mac"><kbd>⌘T</kbd></td><td class="linux"><kbd>Ctrl+Shift+T</kbd></td></tr>
+      <tr><th scope="row">Go to a tab</th><td class="mac"><kbd>⌘1</kbd> to <kbd>⌘9</kbd></td><td class="linux"><kbd>Alt+1</kbd> to <kbd>Alt+9</kbd></td></tr>
+      <tr><th scope="row">Split to the right</th><td class="mac"><kbd>⌘D</kbd></td><td class="linux"><kbd>Ctrl+Shift+O</kbd></td></tr>
+      <tr><th scope="row">Split down</th><td class="mac"><kbd>⇧⌘D</kbd></td><td class="linux"><kbd>Ctrl+Shift+E</kbd></td></tr>
+      <tr><th scope="row">Move between splits</th><td class="mac"><kbd>⌥⌘</kbd> and an arrow</td><td class="linux"><kbd>Ctrl+Alt</kbd> and an arrow</td></tr>
+      <tr><th scope="row">Zoom the split</th><td class="mac"><kbd>⇧⌘↩</kbd></td><td class="linux"><kbd>Ctrl+Shift+Enter</kbd></td></tr>
+      <tr><th scope="row">Find</th><td class="mac"><kbd>⌘F</kbd></td><td class="linux"><kbd>Ctrl+Shift+F</kbd></td></tr>
+      <tr><th scope="row">Settings</th><td class="mac"><kbd>⌘,</kbd></td><td class="linux"><kbd>Ctrl+,</kbd></td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="install" class="wrap install">
+  <h2>Install it</h2>
+  <div class="downloads" data-release hidden>
+    <p>Version <span data-version></span>. Pick the file for your computer.</p>
+    <p>Mac files need macOS 15. Linux files need glibc 2.38, which Debian 13 and Ubuntu 24.04 have. If macOS blocks the
+    app, allow it in System Settings under Privacy &amp; Security.</p>
+    <ul>
+      <li><a data-file="-apple.dmg">Mac with an Apple chip</a></li>
+      <li><a data-file="-intel.dmg">Mac with an Intel chip</a></li>
+      <li><a data-file="_amd64.deb">Debian package, Intel and AMD</a></li>
+      <li><a data-file="_arm64.deb">Debian package, ARM</a></li>
+      <li><a data-file="-x86_64.AppImage">AppImage, Intel and AMD</a></li>
+      <li><a data-file="-aarch64.AppImage">AppImage, ARM</a></li>
+    </ul>
+  </div>
+  <p data-no-release>There is no packaged release yet. Ready-made files for Mac and Linux will be on the
+    <a href="https://github.com/adetxt/bungur/releases">releases page</a>. Until then, build it yourself.</p>
+
+  <div class="build">
+    <div>
+      <h3>Build it on a Mac</h3>
+      <p>You need an Apple chip, macOS 15, Clang 16 and <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.28">Blood 0.0.28</a>.</p>
+      <div class="code"><pre tabindex="0" aria-label="Commands to build on a Mac"><code id="mac-build">git clone https://github.com/adetxt/bungur
+cd bungur
+tools/bundle.sh
+open build/Bungur.app</code></pre><button type="button" data-copy="mac-build" data-needs-js>Copy</button></div>
+    </div>
+    <div>
+      <h3>Build it for Linux</h3>
+      <p>Docker brings the tools. The packages appear in <code>dist/linux</code>, for the processor of the computer you run it on.</p>
+      <div class="code"><pre tabindex="0" aria-label="Commands to build for Linux"><code id="linux-build">git clone https://github.com/adetxt/bungur
+cd bungur
+docker build -t bungur-linux packaging/linux
+docker run --rm -v "$PWD":/src -w /src \
+  bungur-linux tools/package-linux.sh --deb --appimage</code></pre><button type="button" data-copy="linux-build" data-needs-js>Copy</button></div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap split limits">
+  <div class="side"><h2>Known roadworks</h2></div>
+  <ul>
+    <li>Bungur is at version 0.1.0, and Blood itself is pre-alpha.</li>
+    <li>The Linux version has been tested in containers, not yet on a daily desktop.</li>
+    <li>On Linux, the quick terminal and in-app updates are missing.</li>
+    <li>On GNOME, windows use X11, because GNOME draws no title bar for Wayland apps like this one.</li>
+  </ul>
+</section>
+
+</main>
+
+<footer class="wrap">
+  <p>Bungur is free under the <a href="https://github.com/adetxt/bungur/blob/main/LICENSE">MIT licence</a>.
+  Something broken? <a href="https://github.com/adetxt/bungur/issues">Open an issue</a>.</p>
+  <p>Not affiliated with Blood, Ghostty, Anthropic or OpenAI. Set in Departure Mono and Spline Sans Mono.</p>
+</footer>
+</body>
+</html>

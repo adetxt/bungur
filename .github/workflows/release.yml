@@ -1,28 +1,44 @@
 name: Release
 
-# Pushing a tag like v0.1.0 tests, builds, signs and notarizes Bungur.app and puts it on the matching GitHub
-# release as two DMGs, one for Apple chips and one for Intel Macs. The tag must match `version` in package.blood.
+# Builds everything people download: two Mac disk images, and a .deb and an AppImage for each kind of Linux machine.
+#
+#   push a tag like v0.1.0        builds, then puts the files on the GitHub release of that tag
+#   "Run workflow" on GitHub      builds only; the files are attached to the run
+#
+# The tag must match `version` in package.blood. With these repository secrets the Mac apps are signed and notarized;
+# without them they are built all the same, and the release notes say how to open them:
+#   DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD    the Developer ID Application certificate
+#   NOTARY_API_KEY_BASE64, NOTARY_API_KEY_ID, NOTARY_API_ISSUER    an App Store Connect API key
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   BLOOD_VERSION: 0.0.28
 
 jobs:
-  dmg:
+  mac:
     runs-on: macos-26
+    timeout-minutes: 60
+    outputs:
+      notarized: ${{ steps.signing.outputs.ready }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Check version matches tag
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
         run: |
           version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "tag $GITHUB_REF_NAME does not match version $version in package.blood" >&2
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in package.blood"
             exit 1
           fi
 
@@ -41,12 +57,15 @@ jobs:
       - name: Test
         run: blood check && blood lint && blood test
 
-      - name: Build
-        run: tools/bundle.sh && tools/bundle.sh --intel
+      - name: Build for Apple chips
+        run: tools/bundle.sh
 
-      # The Developer ID certificate and the notary API key go into a throwaway
-      # keychain that the last step deletes.
+      - name: Build for Intel
+        run: tools/bundle.sh --intel
+
+      # The certificate and the API key go into a throwaway keychain that the last step deletes.
       - name: Import signing credentials
+        id: signing
         env:
           DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
@@ -54,12 +73,15 @@ jobs:
           NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
           NOTARY_API_ISSUER: ${{ secrets.NOTARY_API_ISSUER }}
         run: |
+          missing=
           for name in DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD NOTARY_API_KEY_BASE64 NOTARY_API_KEY_ID NOTARY_API_ISSUER; do
-            if [ -z "${!name}" ]; then
-              echo "$name secret is not set" >&2
-              exit 1
-            fi
+            [ -n "${!name}" ] || missing="$missing $name"
           done
+          if [ -n "$missing" ]; then
+            echo "::warning::The Mac apps are not notarized. Missing secrets:$missing"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           keychain="$RUNNER_TEMP/signing.keychain-db"
           echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           password=$(openssl rand -base64 24)
@@ -75,22 +97,93 @@ jobs:
           xcrun notarytool store-credentials bungur-notary --keychain "$keychain" \
             --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_API_KEY_ID" --issuer "$NOTARY_API_ISSUER"
           rm "$RUNNER_TEMP/developer_id.p12" "$RUNNER_TEMP/notary.p8"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
-      - name: Sign, notarize and package DMGs
-        run: tools/release.sh --notarize
+      - name: Make the disk images
+        run: tools/release.sh ${{ steps.signing.outputs.ready == 'true' && '--notarize' || '' }}
 
-      - name: Publish release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+            dist/bungur.rb
+          if-no-files-found: error
+
+      - name: Delete the signing keychain
+        if: always()
+        run: if [ -n "${KEYCHAIN:-}" ]; then security delete-keychain "$KEYCHAIN"; fi
+
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare the build image
+        run: docker build -t bungur-linux packaging/linux
+
+      - name: Test
+        run: docker run --rm -v "$PWD":/src -w /src bungur-linux sh -c 'blood check && blood test'
+
+      - name: Make the packages
+        run: docker run --rm -v "$PWD":/src -w /src bungur-linux tools/package-linux.sh --deb --appimage
+
+      - name: Install and start the package
+        run: |
+          docker run --rm -v "$PWD/dist/linux":/p debian:trixie-slim sh -c \
+            'apt-get update -qq && apt-get install -y -qq --no-install-recommends /p/*.deb >/dev/null && bungur --version'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/linux/*.deb
+            dist/linux/*.AppImage
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [mac, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Put the files on the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTARIZED: ${{ needs.mac.outputs.notarized }}
         run: |
-          printf '## Install\n\nMacs with an Apple chip need the DMG ending in `-apple`, Intel Macs the one ending in `-intel`. Open it and drag Bungur into Applications.\n' > "$RUNNER_TEMP/notes.md"
+          cd files
+          sha256sum *.dmg *.deb *.AppImage > SHA256SUMS.txt
+          {
+            echo "## Which file"
+            echo
+            echo "| Your computer | File |"
+            echo "|---|---|"
+            echo "| Mac with an Apple chip | \`$(ls *-apple.dmg)\` |"
+            echo "| Mac with an Intel chip | \`$(ls *-intel.dmg)\` |"
+            echo "| Debian or Ubuntu | \`.deb\`: \`amd64\` for Intel and AMD, \`arm64\` for ARM |"
+            echo "| Other Linux | \`.AppImage\`: \`x86_64\` for Intel and AMD, \`aarch64\` for ARM |"
+            echo
+            if [ "$NOTARIZED" != true ]; then
+              echo "The Mac apps in this release are not notarized by Apple. macOS blocks them the first time: open"
+              echo "System Settings, Privacy & Security, and choose Open Anyway."
+              echo
+            fi
+          } > ../notes.md
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --title "Bungur $GITHUB_REF_NAME" --generate-notes --notes-file "$RUNNER_TEMP/notes.md"
-          gh release upload "$GITHUB_REF_NAME" dist/*.dmg dist/*.dmg.sha256 dist/bungur.rb --clobber
-
-      - name: Delete signing keychain
-        if: always()
-        run: |
-          if [ -n "${KEYCHAIN:-}" ]; then
-            security delete-keychain "$KEYCHAIN"
-          fi
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Bungur $GITHUB_REF_NAME" --generate-notes --notes-file ../notes.md
+          gh release upload "$GITHUB_REF_NAME" * --clobber
