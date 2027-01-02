@@ -358,7 +358,9 @@ int32_t bungur_linux_window(const char *what) {
         const xcb_window_t root = screens.data->root;
         // The window manager lists its windows from the lowest to the topmost.
         uint32_t all[1024], ours[1024], n = 0, active = 0, pid = 0;
-        const uint32_t count = property(x, root, "_NET_CLIENT_LIST_STACKING", all, 1024);
+        uint32_t count = property(x, root, "_NET_CLIENT_LIST_STACKING", all, 1024);
+        // Some window managers, such as xfwm4, keep only the list in creation order.
+        if (count == 0) count = property(x, root, "_NET_CLIENT_LIST", all, 1024);
         for (uint32_t i = 0; i < count; i++) if (property(x, all[i], "_NET_WM_PID", &pid, 1) == 1 && pid == (uint32_t)getpid()) ours[n++] = all[i];
         if (n > 0) {
             xcb_window_t front = ours[n - 1];

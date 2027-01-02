@@ -72,7 +72,7 @@ fn start() -> u8 needs { Desk, std.tasks.Tasks } {
         .Ok(x) => x
         .Err(e) => { std.sys.Stdio.eprintln("bungur: $e. See bungur --help."); return 2u8 }
     }
-    if args.help { say(HELP); return 0u8 }
+    if args.help { say("$HELP\n"); return 0u8 }
     if args.version { say("bungur $VERSION\n"); return 0u8 }
     let paths = find_paths(args.data)
     let pack = read_file(paths.themes) ?? ""
@@ -83,6 +83,11 @@ fn start() -> u8 needs { Desk, std.tasks.Tasks } {
     if args.check {
         for p in cfg.problems { say("$p\n") }
         return if cfg.problems.is_empty() { 0u8 } else { 1u8 }
+    }
+    if !args.shot.is_empty() {
+        for name in args.acts {
+            if !name.starts_with("@") && parse_action(name) is .None { std.sys.Stdio.eprintln("bungur: no action $name"); return 2u8 }
+        }
     }
     let app = App { paths, pack, cfg, headless: !args.shot.is_empty() && !args.onscreen, keeps: args.shot.is_empty() || !args.data.is_empty() }
     app.load_state()
@@ -191,7 +196,7 @@ fn App.shoot(mut a: App, mut conns: Conns, args: Args, jobs: std.sync.Channel<Jo
     let buf = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
     a.settle(mut conns, mut buf, 1500, jobs, done, replies)
     for name in args.acts {
-        if name.starts_with("@wait:") { a.settle(mut conns, mut buf, whole(name[6..name.len()]) ?? 0, jobs, done, replies) } else if name.starts_with("@") { a.play(mut conns, li, name) } else if parse_action(name) is .Some(action) { a.act(mut conns, li, action) } else { std.sys.Stdio.eprintln("bungur: no action $name") }
+        if name.starts_with("@wait:") { a.settle(mut conns, mut buf, whole(name[6..name.len()]) ?? 0, jobs, done, replies) } else if name.starts_with("@") { a.play(mut conns, li, name) } else if parse_action(name) is .Some(action) { a.act(mut conns, li, action) }
         a.settle(mut conns, mut buf, 700, jobs, done, replies)
         if a.lives.is_empty() { return false }
         li = a.lives.len() - 1
@@ -202,7 +207,9 @@ fn App.shoot(mut a: App, mut conns: Conns, args: Args, jobs: std.sync.Channel<Jo
         a.settle(mut conns, mut buf, 1500, jobs, done, replies)
     }
     if a.lives.is_empty() { return false }
-    a.lives[li].sh.screenshot(args.shot)
+    let saved = a.lives[li].sh.screenshot(args.shot)
+    if !saved { std.sys.Stdio.eprintln("bungur: can't save ${args.shot}") }
+    saved
 }
 
 /// Replays input: `@wait:500` in milliseconds, `@mods:1` for held Command, `@click:x,y`, `@double:x,y`, `@right:x,y`, `@move:x,y`, `@drag:x,y,x,y` or `@key:super+t`.
