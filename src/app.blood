@@ -14,7 +14,7 @@ const SCENE_NODES: u64 = 8192
 
 /// What the pressed mouse button is holding.
 @derive(Copy, Eq)
-pub enum Grab { None, Pane(u64), Divider(u64), Edge, Scene, Handle(u64) }
+pub enum Grab { None, Pane(u64), Divider(u64), Edge, PullEdge, Scene, Handle(u64) }
 
 /// What the pointer rests on, so that the tab card and the tooltips can wait a moment before they show.
 pub struct Hover {
@@ -189,7 +189,7 @@ pub fn App.open_window(mut a: App, w: f32, h: f32, quick: bool) -> Option<u64> n
     let scene = ui.Scene.open_in<Msg>(sh.host_handle(), SCENE_NODES, w, h)
     // Splits, tabs and menus appear at once, as in a native terminal.
     scene.prefer(.Reduced)
-    let win = Win { id: a.id(), w, h, chip: (0.0, 0.0), sidebar: a.saved.sidebar && a.cfg.title_style != .Tabs, bare: a.is_bare(), title_tabs: a.cfg.title_style == .Tabs, system_title: on_mac() && a.cfg.title_style == .Native, shared: a.shared.clone(), sidebar_w: std.num.clamp(a.saved.sidebar_width.to_f32(), SIDEBAR_MIN, SIDEBAR_MAX), colors: a.cfg.colors, quick }
+    let win = Win { id: a.id(), w, h, chip: (0.0, 0.0), sidebar: a.saved.sidebar && a.cfg.title_style != .Tabs, bare: a.is_bare(), title_tabs: a.cfg.title_style == .Tabs, system_title: on_mac() && a.cfg.title_style == .Native, shared: a.shared.clone(), pull_w: a.saved.pull_width.to_f32(), sidebar_w: std.num.clamp(a.saved.sidebar_width.to_f32(), SIDEBAR_MIN, SIDEBAR_MAX), colors: a.cfg.colors, quick }
     a.lives.push(Live { win: move win, sh, scene: move scene, visible: !quick, pressed: (0, 0), lifted: (0.0, 0.0) })
     let li = a.lives.len() - 1
     a.lives[li].win.colors.split = a.cfg.split_line

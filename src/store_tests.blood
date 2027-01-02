@@ -30,7 +30,7 @@ test "damaged trees are refused" {
 }
 
 test "state encodes and decodes" {
-    let s = SavedState { sidebar: false, sidebar_width: 300.0 }
+    let s = SavedState { sidebar: false, sidebar_width: 300.0, pull_width: 525.0 }
     s.windows.push(SavedWindow { title: "a \"b\"", tabs: [SavedTab { title: "x", nodes: [SavedNode { cwd: "/tmp" }] }] })
     let .Some(back) = decode_state(std.json.encode(s)) else { assert false; return }
     assert back == s

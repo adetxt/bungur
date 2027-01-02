@@ -1,0 +1,258 @@
+namespace bungur
+
+fn pull_rule(l: Look, mut v: ui.View<Msg>) {
+    v.rect("rule", ui.Box { w: .Fill, h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+}
+
+fn draw_pull(w: Win, l: Look, dock: PullDock, mut v: ui.View<Msg>) {
+    let width = w.pull_width()
+    let target = dock.target
+    let repo = target.url.split("/pull/")[0].replace("https://github.com/", "")
+    let surface = v.style(ui.Style { bg: .Some(l.bg), clip_children: true })
+    v.row("right", at(w.w - width, w.content().y)) { mut v =>
+        let near = std.f32.abs(w.mouse_x - (w.w - width)) <= 5.0 && w.mouse_y >= w.content().y
+        v.rect("edge", ui.Box { w: pt(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(if near { l.spot } else { l.line }) }) })
+        v.col("pull", ui.Box { w: .Fill, h: .Fill, style: surface }) { mut v =>
+            v.row("strip", ui.Box { w: .Fill, h: pt(40.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(l.side) }) }) { mut v =>
+                v.row("tab", ui.Box { w: .Hug, h: pt(28.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 3.0 }, style: v.style(ui.Style { bg: .Some(l.panel), radius: 8.0 }) }) { mut v =>
+                    mark_image(w, l, dock.state().mark(), 14.0, mut v)
+                    v.text("label", "Pull request", words(mut v, l.ink, 12.0, ui.FACE_MEDIUM))
+                    icon_button(l, "close", "xmark", "Close pull request", 22.0, 10.0, Msg.ClosePull, mut v)
+                }
+            }
+            pull_rule(l, mut v)
+            v.row("repo", ui.Box { w: .Fill, h: pt(44.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                v.text_box("name", repo, .Fill, pt(16.0), words(mut v, l.quiet, 12.0, ui.FACE_MEDIUM))
+                icon_button(l, "open", "arrow.up.right.square", "Open on GitHub", 26.0, 14.0, Msg.OpenUrl(target.url.clone()), mut v)
+                if dock.result is .Some(_) { icon_button(l, "refresh", "arrow.clockwise", "Refresh pull request", 26.0, 14.0, Msg.ShowPull { tab: w.tabs.items[w.tabs.selected].id, target: target.clone() }, mut v) }
+            }
+            v.col("main", ui.Box.fill()) { mut v =>
+                pull_rule(l, mut v)
+                match dock.result {
+                    .None => v.text("loading", "Loading pull request…", prose(mut v, l.quiet, 13.0))
+                    .Some(.Err(reason)) => {
+                        v.col("error", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+                            v.text("message", reason, prose(mut v, l.ink, 13.0))
+                            push_button(l, "Retry", .Plain, true, Msg.ShowPull { tab: w.tabs.items[w.tabs.selected].id, target: target.clone() }, mut v)
+                        }
+                    }
+                    .Some(.Ok(d)) => pull_summary(w, l, dock, d, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn pull_summary(w: Win, l: Look, dock: PullDock, d: PullDetails, mut v: ui.View<Msg>) {
+    let t = dock.target
+    let state = dock.state()
+    let color = match state { .Open => shade(l.dark, 0x116329, 0x64E588), .Merged => shade(l.dark, 0x6639A6, 0xD6A5FF), .Draft => l.ink, _ => shade(l.dark, 0xA40E26, 0xFF918B) }
+    let compact = w.pull_width() < 385.0 || (w.pull_width() < 420.0 && (d.count >= 100 || d.commits.len() >= 10 || d.checks.len() >= 10))
+    v.col("summary", ui.Box { w: .Fill, h: .Hug, gap: 9.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 14.0, bottom: 6.0 } }) { mut v =>
+        v.text("title", "${d.title} #${t.number}", v.style(ui.Style { color: .Some(l.ink), font: ui.Font.sized(14.0, ui.FACE_BOLD) }))
+        v.row("state", ui.Box { w: .Hug, h: pt(22.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(l.bg, color, if l.dark { 0.16 } else { 0.13 })), radius: 6.0 }) }) { mut v =>
+            mark_image(w, l, state.mark(), 13.0, mut v)
+            v.text("label", state.label(), words(mut v, color, 12.0, ui.FACE_MEDIUM))
+        }
+        v.text("branches", "${d.author} · ${d.head} into ${d.base}", prose(mut v, l.quiet, 12.0))
+    }
+    v.row("tabs", ui.Box { w: .Fill, h: pt(38.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        for page in [PullPage.Conversation, PullPage.Commits, PullPage.Checks, PullPage.Files] {
+            let label = match page { .Conversation => if w.pull_width() < 300.0 { "PR" } else { "Conversation" }, .Commits => "Commits", .Checks => "Checks", .Files => if compact { "Files" } else { "Files changed" } }
+            let count = match page { .Conversation => "", .Commits => if d.has_commits { "${d.commits.len()}" } else { "" }, .Checks => if d.has_checks { "${d.checks.len()}" } else { "" }, .Files => "${d.count}" }
+            let active = page == dock.page
+            v.col("$page", ui.Box { w: .Hug, h: .Fill, style: v.style(ui.Style { hover_bg: .Some(l.hover) }) }) { mut v =>
+                v.on_click(Msg.PullTab(page))
+                v.describe_click_label(label)
+                v.row("label", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(if compact { 5.0 } else { 7.0 }, 0.0) }) { mut v =>
+                    v.text("text", label, words(mut v, if active { l.spot } else { l.ink }, 12.0, ui.FACE_MEDIUM))
+                    if !count.is_empty() && w.pull_width() >= 345.0 {
+                        v.row("badge", ui.Box { w: .Hug, h: pt(17.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: v.style(ui.Style { bg: .Some(tint(l, 0.08)), radius: 5.0 }) }) { mut v =>
+                            v.text("n", count, words(mut v, l.quiet, 10.0, ui.FACE_MEDIUM))
+                        }
+                    }
+                }
+                v.rect("underline", ui.Box { w: .Fill, h: pt(2.0), style: v.style(ui.Style { bg: .Some(if active { l.accent } else { l.bg }) }) })
+            }
+        }
+    }
+    v.scroll("${w.tabs.items[w.tabs.selected].id}/${t.url}/${dock.page}", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        match dock.page {
+            .Conversation => {
+                let date = try {
+                    let time = std.time.parse_rfc3339(d.created)?.ns / 1_000_000_000 + w.shared.zone
+                    "${short_date(time)} at ${short_time(time)}"
+                } catch { std.Malformed { .. } => d.created.clone() }
+                v.text("opened", "${d.author} opened this pull request  ·  $date", prose(mut v, l.quiet, 12.0))
+                if d.body.trim().is_empty() { v.text("empty", "No description provided.", prose(mut v, l.quiet, 13.0)) } else { pull_markdown(l, w.pull_width() - 40.0, d.body, mut v) }
+                for i in 0..d.comments.len() {
+                    v.col_at("comment", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        pull_rule(l, mut v)
+                        heading(l, "author", d.comments[i].title, mut v)
+                        pull_markdown(l, w.pull_width() - 40.0, d.comments[i].detail, mut v)
+                    }
+                }
+            }
+            .Files => {
+                draw_counts(l, d.lines, 13.0, 8.0, mut v)
+                for i in 0..d.files.len() {
+                    let f = d.files[i]
+                    let open = dock.expanded == .Some(i)
+                    v.col_at("file", i, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        let skin = v.style(ui.Style { hover_bg: .Some(l.hover), radius: 4.0 })
+                        v.row("toggle", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 4.0), style: skin }) { mut v =>
+                            v.on_click(Msg.TogglePatch(i))
+                            v.describe_click_label("Toggle diff for ${f.path}")
+                            sym(mut v, "chevron", if open { "chevron.down" } else { "chevron.right" }, 10.0, 8.0, 2u8, .Color { color: l.quiet })
+                            v.col("name", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("path", f.path, prose(mut v, l.ink, 12.0)) }
+                            draw_counts(l, f.lines, 11.0, 4.0, mut v)
+                        }
+                        if open {
+                            v.col("patch", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                                draw_patch(l, f.patch, t.url, mut v)
+                            }
+                        }
+                    }
+                }
+                link(l, "diff", "View full diff on GitHub", Msg.OpenUrl("${t.url}/files"), mut v)
+            }
+            .Checks => pull_items(l, d.checks, d.has_checks, "${t.url}/checks", mut v)
+            .Commits => pull_items(l, d.commits, d.has_commits, "${t.url}/commits", mut v)
+        }
+    }
+}
+
+fn pull_items(l: Look, items: Vec<PullItem>, known: bool, url: str, mut v: ui.View<Msg>) {
+    if items.is_empty() { v.text("empty", if known { "Nothing to show." } else { "Details available on GitHub." }, prose(mut v, l.quiet, 13.0)) }
+    for i in 0..items.len() {
+        let item = items[i]
+        v.col_at("item", i, ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+            heading(l, "title", item.title, mut v)
+            let color = match item.detail { "SUCCESS" => l.green, "FAILURE" | "ERROR" => l.red, _ => l.quiet }
+            v.text("detail", item.detail, prose(mut v, color, 12.0))
+            pull_rule(l, mut v)
+        }
+    }
+    link(l, "more", "View on GitHub", Msg.OpenUrl(url.clone()), mut v)
+}
+
+fn pull_markdown(l: Look, width: f32, body: str, mut v: ui.View<Msg>) {
+    let lines = body.lines()
+    let code = false
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("```") { code = !code; continue }
+        if line.is_empty() { continue }
+        let bullet = !code && (line.starts_with("- ") || line.starts_with("* "))
+        v.col_at("block", i, ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+            if code {
+                v.text("code", lines[i], v.style(ui.Style { color: .Some(l.ink), font: ui.Font.sized(12.0, ui.FACE_MONO) }))
+            } else if line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ") {
+                let start = line.find(" ") catch { NotFound => 0 }
+                v.text("heading", line[start + 1..line.len()].clone(), v.style(ui.Style { color: .Some(l.ink), font: ui.Font.sized(15.0, ui.FACE_BOLD) }))
+                pull_rule(l, mut v)
+            } else {
+                v.row("paragraph", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    if bullet { v.text("bullet", "•", prose(mut v, l.ink, 14.0)) }
+                    let text = if bullet { line[2..line.len()].clone() } else { line.clone() }
+                    v.col("copy", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        pull_paragraph(l, width - (if bullet { 16.0 } else { 0.0 }), text, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PullRun { text: str, face: u8 }
+
+/// Wrap at word boundaries, merging adjacent words with the same face.
+fn pull_paragraph(l: Look, width: f32, text: str, mut v: ui.View<Msg>) {
+    if width < 120.0 || text.len() > 4096 || (!text.contains("**") && !text.contains("`")) {
+        v.text("plain", text, prose(mut v, l.ink, 13.0))
+        return
+    }
+    let rows: Vec<Vec<PullRun>> = []
+    let row: Vec<PullRun> = []
+    let used: f32 = 0.0
+    let bold = false
+    let mono = false
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        let code = mono || word.starts_with("`")
+        let strong = bold || word.starts_with("**")
+        if word.split("`").len() % 2 == 0 { mono = !mono }
+        if !code && word.split("**").len() % 2 == 0 { bold = !bold }
+        let face = if code { ui.FACE_MONO } else if strong { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+        let part = word.replace("**", "").replace("`", "")
+        let size: f32 = if code { 12.0 } else { 13.0 }
+        let advance = v.measure_text(part, ui.Font.sized(size, face)) + (if code { 10.0 } else { 4.0 })
+        if advance > width {
+            v.text("plain", text.replace("**", "").replace("`", ""), prose(mut v, l.ink, 13.0))
+            return
+        }
+        if used + advance > width {
+            rows.push(std.mem.take(mut row))
+            used = 0.0
+        }
+        used += advance
+        if !row.is_empty() && row[row.len() - 1].face == face {
+            let last = row.len() - 1
+            row[last].text.push(" $part")
+        } else { row.push(PullRun { text: part, face }) }
+    }
+    if !row.is_empty() { rows.push(move row) }
+    for i in 0..rows.len() {
+        v.row_at("line", i, ui.Box { w: .Fill, h: pt(20.0), gap: 4.0, align: .Center }) { mut v =>
+            for j in 0..rows[i].len() {
+                let run = rows[i][j]
+                let code = run.face == ui.FACE_MONO
+                let skin = v.style(ui.Style { bg: if code { .Some(tint(l, 0.09)) } else { .None }, radius: 4.0 })
+                v.row_at("span", j, ui.Box { w: .Hug, h: pt(18.0), align: .Center, pad: ui.Insets.xy(if code { 3.0 } else { 0.0 }, 0.0), style: skin }) { mut v =>
+                    v.text("word", run.text, words(mut v, l.ink, if code { 12.0 } else { 13.0 }, run.face))
+                }
+            }
+        }
+    }
+}
+
+fn draw_patch(l: Look, patch: str, url: str, mut v: ui.View<Msg>) {
+    let lines = patch.lines()
+    let old: u64 = 0
+    let next: u64 = 0
+    let mono = ui.Font.sized(11.0, ui.FACE_MONO)
+    let number = v.style(ui.Style { color: .Some(l.quiet), font: mono })
+    for i in 0..std.num.min(lines.len(), 200) {
+        let line = lines[i]
+        let hunk = line.starts_with("@@")
+        let add = line.starts_with("+")
+        let del = line.starts_with("-")
+        let note = line.starts_with("\\")
+        if hunk {
+            let parts = line.split(" ")
+            if parts.len() >= 3 {
+                old = whole(parts[1].replace("-", "").split(",")[0]) ?? 0
+                next = whole(parts[2].replace("+", "").split(",")[0]) ?? 0
+            }
+        }
+        let ink = if add { l.green } else if del { l.red } else if hunk { l.quiet } else { l.ink }
+        let bg = if add || del { ui.Color.mix_srgb(l.bg, ink, 0.14) } else { tint(l, if hunk { 0.09 } else { 0.025 }) }
+        v.row_at("line", i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 2.0), style: v.style(ui.Style { bg: .Some(bg) }) }) { mut v =>
+            if !hunk {
+                v.text_box("old", if add || note { "" } else { "$old" }, pt(34.0), pt(14.0), number)
+                v.text_box("new", if del || note { "" } else { "$next" }, pt(34.0), pt(14.0), number)
+            }
+            v.col("code", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.text("text", line.replace("\t", "    "), v.style(ui.Style { color: .Some(ink), font: mono }))
+            }
+        }
+        if !hunk && !note {
+            if !add { old += 1 }
+            if !del { next += 1 }
+        }
+    }
+    if patch.is_empty() || lines.len() > 200 {
+        let label = if patch.is_empty() { "No inline patch available" } else { "Showing the first 200 lines" }
+        link(l, "more", "$label · View on GitHub", Msg.OpenUrl("$url/files"), mut v)
+    }
+}

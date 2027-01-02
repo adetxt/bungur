@@ -87,6 +87,7 @@ pub fn draw(w: Win, mut v: ui.View<Msg>) {
         draw_panes(w, l, mut v)
         if w.side() > 0.0 { draw_sidebar(w, l, mut v) } else if w.has_tabbar() { draw_tabbar(w, l, mut v) }
         if w.top() > 0.0 { draw_title(w, l, mut v) }
+        if w.pull_width() > 0.0 && w.tabs.items[w.tabs.selected].pull_dock is .Some(d) { draw_pull(w, l, d, mut v) }
         draw_drop(w, l, mut v)
         draw_chip(w, l, mut v)
         draw_pill(w, l, mut v)

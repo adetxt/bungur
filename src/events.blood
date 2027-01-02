@@ -283,12 +283,15 @@ fn App.pointer(mut a: App, mut conns: Conns, li: u64, ev: ui.engine.HostEvent) n
         }
     }
     if floats { over = .None; line = .None; edge = false }
+    let pull_w = a.lives[li].win.pull_width()
+    let pull_edge = !floats && pull_w > 0.0 && y >= a.lives[li].win.content().y &&
+        std.f32.abs(x - (a.lives[li].win.w - pull_w)) <= 5.0
     let on_grip = panes.len() > 1 && line is .None && over is .Some(g) && y < g.rect.y + HANDLE_H && std.f32.abs(x - g.rect.x - g.rect.w / 2.0) <= HANDLE_W / 2.0
     let handle: u64 = if panes.len() > 1 && line is .None && over is .Some(g) && y < g.rect.y + g.rect.h * 0.2 { g.pane } else { 0 }
     if a.lives[li].win.handle != handle { a.lives[li].win.handle = handle; a.lives[li].dirty = true }
 
     if ev.kind == ui.engine.EV_DOWN {
-        a.lives[li].grab = if edge { Grab.Edge } else if line is .Some(d) { Grab.Divider(d.node) } else if on_grip && over is .Some(q) { Grab.Handle(q.pane) } else if over is .Some(p) { Grab.Pane(p.pane) } else { Grab.Scene }
+        a.lives[li].grab = if pull_edge && ui.engine.button_from_mods(ev.mods) == .Left { Grab.PullEdge } else if edge { Grab.Edge } else if line is .Some(d) { Grab.Divider(d.node) } else if on_grip && over is .Some(q) { Grab.Handle(q.pane) } else if over is .Some(p) { Grab.Pane(p.pane) } else { Grab.Scene }
         if line is .Some(d) && a.lives[li].grab == .Divider(d.node) {
             let now = std.sys.Clock.now()
             let was = a.lives[li].pressed
@@ -311,6 +314,12 @@ fn App.pointer(mut a: App, mut conns: Conns, li: u64, ev: ui.engine.HostEvent) n
         }
     }
     match a.lives[li].grab {
+        .PullEdge => if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_UP {
+            a.lives[li].win.pull_w = std.num.max(1.0, std.f32.round(a.lives[li].win.w - x))
+            a.lives[li].win.pull_w = a.lives[li].win.pull_width()
+            if ev.kind == ui.engine.EV_UP { a.saved.pull_width = a.lives[li].win.pull_w.to_f64() }
+            a.lives[li].dirty = true
+        }
         .Edge => if ev.kind == ui.engine.EV_MOVE {
             a.lives[li].win.sidebar_w = std.f32.round(std.num.clamp(x, SIDEBAR_MIN, SIDEBAR_MAX))
             a.saved.sidebar_width = a.lives[li].win.sidebar_w.to_f64()
@@ -330,6 +339,7 @@ fn App.pointer(mut a: App, mut conns: Conns, li: u64, ev: ui.engine.HostEvent) n
         }
         .Scene => a.to_scene(li, ev)
         .None => {
+            if pull_edge { a.aim(li, .ResizeEW); return }
             if !edge && line is .None && !on_grip && over is .Some(p) { a.aim_pane(li, p.pane) } else { a.aim(li, if edge { .ResizeEW } else if line is .Some(d) { if d.beside { .ResizeEW } else { .ResizeNS } } else if on_grip { .Pointer } else { .Default }) }
             if ev.kind == ui.engine.EV_SCROLL && a.lives[li].win.has_tabbar() && y >= a.lives[li].win.top() && y < a.lives[li].win.top() + TABBAR_H {
                 a.lives[li].win.bar_x -= (ev.a + ev.b).to_f32() / 16.0
@@ -407,7 +417,7 @@ fn App.rest(mut a: App, li: u64, now: u64) {
     if idle && !on_card {
         for r in a.lives[li].win.tabs.rows() { if r is .Item { tab: i } && a.lives[li].scene.rect_of(row_id(a.lives[li].win, r)) is .Some(b) && b.contains(x, y) && y >= a.lives[li].win.top() { tab = a.lives[li].win.tabs.items[i].id; spot = plain_rect(b) } }
         for (id, words_shown) in a.lives[li].win.tips() { if a.lives[li].scene.rect_of(id) is .Some(b) && b.contains(x, y) { text = words_shown.clone() } }
-        if tab == 0 && text.is_empty() && !a.lives[li].win.tabs.items.is_empty() && a.lives[li].scene.rect_of(ui.key("window").child("title").child("context").child("text")) is .Some(b) && b.contains(x, y) {
+        if a.lives[li].win.pull_width() == 0.0 && tab == 0 && text.is_empty() && !a.lives[li].win.tabs.items.is_empty() && a.lives[li].scene.rect_of(ui.key("window").child("title").child("context").child("text")) is .Some(b) && b.contains(x, y) {
             // The title bar's own card describes the selected tab, below the line.
             if a.lives[li].win.folder_of(a.lives[li].win.tabs.selected) is .Some(f) && f.status is .Some(_) {
                 tab = a.lives[li].win.tabs.items[a.lives[li].win.tabs.selected].id
@@ -658,7 +668,7 @@ fn App.fit(mut a: App, li: u64) needs { std.sys.Clock } {
     let lines: Vec<Divider> = []
     a.lives[li].win.layout(mut panes, mut lines)
     // Dragging the sidebar would make programs redraw at every step, so their size waits for the end.
-    if a.lives[li].grab == .Edge { return }
+    if a.lives[li].grab == .Edge || a.lives[li].grab == .PullEdge { return }
     for q in panes {
         let .Some(p) = a.lives[li].win.pane_index(q.pane) else { continue }
         let size = ui.Size { w: q.rect.w, h: q.rect.h }

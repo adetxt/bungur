@@ -112,3 +112,107 @@ fn github(url: str, mut quiet: i64, token: str) -> Option<Vec<u8>> needs { std.s
     }
     .None
 }
+
+pub struct PullTarget { pub root: str, pub number: u64, pub state: PullState, pub url: str }
+pub struct PullFile { pub path: str, pub patch: str = "", pub lines: (u64, u64) }
+pub struct PullItem { pub title: str, pub detail: str }
+pub struct PullDetails {
+    pub state: Option<PullState> = .None
+    pub author: str = "", pub created: str = "", pub head: str = "", pub base: str = ""
+    pub comments: Vec<PullItem> = [], pub commits: Vec<PullItem> = [], pub checks: Vec<PullItem> = []
+    pub has_commits: bool = false, pub has_checks: bool = false
+    pub title: str, pub body: str, pub lines: (u64, u64), pub count: u64, pub files: Vec<PullFile> = []
+}
+
+fn pull_details(c: std.json.Cursor, rest: bool) -> PullDetails fails { std.json.Bad } {
+    let details = PullDetails {
+        title: c.field("title")?.as_str()?, body: c.opt_str("body")? ?? "",
+        lines: (c.field("additions")?.as_u64()?, c.field("deletions")?.as_u64()?),
+        count: c.field(if rest { "changed_files" } else { "changedFiles" })?.as_u64()?
+    }
+    let state = c.opt_str("state")? ?? ""
+    let draft = c.opt_bool(if rest { "draft" } else { "isDraft" })? ?? false
+    let conflict = if rest { !(c.opt_bool("mergeable")? ?? true) } else { c.opt_str("mergeable")? == .Some("CONFLICTING") }
+    details.state = match state {
+        "MERGED" => .Some(.Merged)
+        "closed" | "CLOSED" => .Some(if c.opt_bool("merged")? ?? false { .Merged } else { .Closed })
+        "open" | "OPEN" => .Some(if conflict { .Conflict } else if draft { .Draft } else { .Open })
+        _ => .None
+    }
+    details.created = c.opt_str(if rest { "created_at" } else { "createdAt" })? ?? ""
+    if c.opt_field(if rest { "user" } else { "author" })? is .Some(user) { details.author = user.opt_str("login")? ?? "" }
+    if rest {
+        if c.opt_field("head")? is .Some(head) { details.head = head.opt_str("ref")? ?? "" }
+        if c.opt_field("base")? is .Some(base) { details.base = base.opt_str("ref")? ?? "" }
+    } else {
+        read_files(mut details, c.field("files")?, "path")?
+        details.head = c.opt_str("headRefName")? ?? ""
+        details.base = c.opt_str("baseRefName")? ?? ""
+        if c.opt_field("comments")? is .Some(list) {
+            let items = list
+            while items.next_elem()? is .Some(item) {
+                let name = if item.opt_field("author")? is .Some(user) { user.opt_str("login")? ?? "ghost" } else { "ghost" }
+                details.comments.push(PullItem { title: name, detail: item.opt_str("body")? ?? "" })
+            }
+        }
+        if c.opt_field("commits")? is .Some(list) {
+            details.has_commits = true
+            let items = list
+            while items.next_elem()? is .Some(item) {
+                let oid = item.field("oid")?.as_str()?
+                details.commits.push(PullItem { title: item.field("messageHeadline")?.as_str()?, detail: oid[0..std.num.min(7, oid.len())].clone() })
+            }
+        }
+        if c.opt_field("statusCheckRollup")? is .Some(list) {
+            details.has_checks = true
+            let items = list
+            while items.next_elem()? is .Some(item) {
+                let status = item.opt_str("conclusion")? ?? ""
+                if status.is_empty() { status = item.opt_str("status")? ?? item.opt_str("state")? ?? "Pending" }
+                details.checks.push(PullItem { title: item.opt_str("name")? ?? item.opt_str("context")? ?? "Check", detail: status })
+            }
+        }
+    }
+    details
+}
+
+fn read_files(mut details: PullDetails, list: std.json.Cursor, key: str) fails { std.json.Bad } {
+    let items = list
+    while details.files.len() < 100 {
+        let .Some(f) = items.next_elem()? else { break }
+        details.files.push(PullFile { path: f.field(key)?.as_str()?, patch: f.opt_str("patch")? ?? "", lines: (f.field("additions")?.as_u64()?, f.field("deletions")?.as_u64()?) })
+    }
+}
+
+fn read_pull(t: PullTarget, around: Around, mut quiet: i64) -> Result<PullDetails, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if find_program("gh", around.path) is .Some(gh) && run_tool(gh, ["pr", "view", t.url.clone(), "--json", "title,body,changedFiles,additions,deletions,files,state,isDraft,mergeable,author,createdAt,headRefName,baseRefName,comments,commits,statusCheckRollup"], t.root, 12, 4_194_304) is .Some(r) && r.code == 0i32 {
+        let parsed = try { Option<PullDetails>.Some(pull_details(std.json.Cursor.new(std.bytes.of_str(r.out)), false)?) } catch { std.json.Bad { .. } => .None }
+        if move parsed is .Some(d) {
+            let details = move d
+            // GraphQL supplies totals but only the REST files endpoint includes patches.
+            let parts = t.url.split("/pull/")
+            if details.count > 0 && parts.len() == 2 && repository_name(parts[0]) is .Some(repo) &&
+                run_tool(gh, ["api", "--hostname", "github.com", "repos/$repo/pulls/${t.number}/files?per_page=100"], t.root, 12, 4_194_304) is .Some(files) && files.code == 0i32 {
+                let old = std.mem.take(mut details.files)
+                try {
+                    read_files(mut details, std.json.Cursor.new(std.bytes.of_str(files.out)), "filename")?
+                    if details.files.len() < old.len() { details.files = old }
+                } catch { std.json.Bad { .. } => details.files = old }
+            }
+            return .Ok(move details)
+        }
+    }
+    if quiet > std.time.wall_ns() / 1_000_000_000 { return .Err("GitHub rate limit reached. Try again later.") }
+    let parts = t.url.split("/pull/")
+    if parts.len() != 2 || parts[1] != "${t.number}" { return .Err("Unexpected pull request URL.") }
+    let .Some(repo) = repository_name(parts[0]) else { return .Err("Could not load details with GitHub CLI.") }
+    let api = "https://api.github.com/repos/$repo/pulls/${t.number}"
+    let .Some(data) = github(api, mut quiet, around.token) else { return .Err("Could not load this pull request. Check your connection and GitHub access.") }
+    try {
+        let details = pull_details(std.json.Cursor.new(data.view_of()), true)?
+        if details.count > 0 && github("$api/files?per_page=100", mut quiet, around.token) is .Some(files) {
+            read_files(mut details, std.json.Cursor.new(files.view_of()), "filename")?
+        }
+        .Ok(details)
+    } catch { std.json.Bad { .. } => .Err("Could not read the GitHub response.") }
+}
