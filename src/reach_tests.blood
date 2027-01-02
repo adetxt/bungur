@@ -28,6 +28,13 @@ test "paths that hide characters are caught" {
     assert !has_control("/tmp/a b é.sh")
 }
 
+test "dropped paths become words of a shell" {
+    assert dropped_text(["/tmp/a.png"]) == "/tmp/a.png"
+    assert dropped_text(["/tmp/My File (1).png", "/tmp/it's $$5"]) == "/tmp/My\\ File\\ \\(1\\).png /tmp/it\\'s\\ \\$$5"
+    assert dropped_text(["/tmp/é.txt"]) == "/tmp/é.txt"
+    assert dropped_text(["/tmp/a\nb"]) == "'/tmp/a\nb'"
+}
+
 test "a path is quoted for the shell" {
     assert shell_quoted("/tmp/it's") == "'/tmp/it'\\''s'"
 }

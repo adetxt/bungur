@@ -213,7 +213,7 @@ fn App.shoot(mut a: App, mut conns: Conns, args: Args, jobs: std.sync.Channel<Jo
     saved
 }
 
-/// Replays input: `@wait:500` in milliseconds, `@mods:1` for held Command, `@click:x,y`, `@double:x,y`, `@right:x,y`, `@move:x,y`, `@drag:x,y,x,y` or `@key:super+t`.
+/// Replays input: `@wait:500` in milliseconds, `@mods:1` for held Command, `@click:x,y`, `@double:x,y`, `@right:x,y`, `@move:x,y`, `@drag:x,y,x,y`, `@drop:x,y,PATH` or `@key:super+t`.
 fn App.play(mut a: App, mut conns: Conns, li: u64, step: str) needs { Desk } {
     let at = step.find(":") catch { NotFound => return }
     let name = step[0..at].clone()
@@ -237,6 +237,14 @@ fn App.play(mut a: App, mut conns: Conns, li: u64, step: str) needs { Desk } {
         let plain = !c.cmd && !c.ctrl && !c.alt && c.key is .Char(cp) && cp != 32u32
         let typed = if c.shift && c.key is .Char(cp) { shifted_key(cp).to_i32() } else { code }
         a.event(mut conns, li, if plain { ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods, a: 0i32, b: typed, t_ns: std.sys.Clock.now() } } else { ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0i32, t_ns: std.sys.Clock.now() } })
+        return
+    }
+    if name == "@drop" {
+        let parts = rest.split(",")
+        if parts.len() < 3 { return }
+        let paths: Vec<str> = []
+        for i in 2..parts.len() { paths.push(parts[i].clone()) }
+        a.drop_files(a.lives[li].win.id, real(parts[0], 0.0, 9999.0) ?? 0.0, real(parts[1], 0.0, 9999.0) ?? 0.0, 0.0, 0.0, paths)
         return
     }
     let n: Vec<f32> = []

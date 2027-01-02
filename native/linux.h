@@ -14,4 +14,10 @@ int32_t bungur_linux_pressed(void);
 #ifdef __linux__
 // On X11: "zoom" the front window, make its pointer a "cross", bring forward the "next-window" or "previous-window", or else the front one.
 int32_t bungur_linux_window(const char *what);
+// The path of a file: address, without a zero at its end. Returns its length, 0 for another address or one that doesn't fit.
+int64_t bungur_linux_uri_path(const char *uri, uint8_t *out, size_t cap);
+// Gives the window that was opened last the number id, and lets it take files.
+void bungur_linux_window_made(uint64_t id);
+// Copies the oldest drop into buf as JSON, as bungur_mac_next does.
+int64_t bungur_linux_dropped(uint8_t *buf, size_t cap);
 #endif

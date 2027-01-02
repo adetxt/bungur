@@ -72,6 +72,7 @@ Press ⇧⌘P for every command and its key. The most used are:
 | ⌘, and ⇧⌘, | open the settings page, read the settings files again |
 
 Right-click a tab, a group or a terminal for its menu. Drag tabs to reorder them or move them into a group.
+Drop files on a terminal to type their paths there.
 In Finder, a folder's Services menu has "New Bungur Tab Here" and "New Bungur Window Here".
 
 On Linux the keys use Ctrl+Shift, as in ⌃⇧T for a new tab. The quick terminal is for macOS only. In-app update installation works on macOS apps and Linux AppImages; `.deb` and other Linux installs notify and link to the release page. Update options (`auto-update`: `off`, `check`, or `download`) live under Settings → General.

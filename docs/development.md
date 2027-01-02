@@ -3,8 +3,8 @@
 Shells, terminal emulation and drawing come from the official Blood packages `pty`, `vt` and `ui.terminal`. The last two
 are in `vendor/`, changed where Bungur needs them to act differently. Everything else is in `src/`, except for what only
 the system's own languages can reach: `native/mac.m` (Objective-C: menus, services, AppleScript, secure input),
-`native/Shortcuts.swift` (Shortcuts actions) and `native/linux.c` (C: the desktop's file dialogs and system-wide keys, X11
-windows).
+`native/Shortcuts.swift` (Shortcuts actions), `native/linux.c` (C: the desktop's file dialogs and system-wide keys, X11
+windows) and `native/drops.c` (C: files dropped on a window in Linux).
 
 ## Check a change
 
@@ -32,7 +32,7 @@ and Clang 16 or later. The Shortcuts actions also need Xcode; without it the app
 build/bungur --shot /tmp/a.png --act new_split:right --act @key:super+shift+p --keys split
 ```
 
-`--act` takes an action name, `@key:CHORD`, `@click:x,y`, `@double:x,y`, `@right:x,y`, `@drag:x,y,x,y`, `@mods:1` for a held
+`--act` takes an action name, `@key:CHORD`, `@click:x,y`, `@double:x,y`, `@right:x,y`, `@drag:x,y,x,y`, `@drop:x,y,PATH`, `@mods:1` for a held
 Command key or `@wait:MS`. `--offline` keeps any run from using the network.
 
 ## Release

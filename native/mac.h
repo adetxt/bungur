@@ -31,7 +31,7 @@ int32_t bungur_mac_state(void);
 // buttons and the size steps in points (0 for none).
 void bungur_mac_style(int32_t appearance, int32_t p3, int32_t bare, double step_w, double step_h);
 // Seconds the local time is ahead of UTC at the given Unix time.
-// Gives the newest unnamed window of the app the number id.
+// Gives the newest unnamed window of the app the number id, and lets it take files.
 void bungur_mac_tag(uint64_t id);
 
 // Reads or, when set is 1, writes window id's place: x and y of its top left corner, width and height, in

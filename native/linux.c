@@ -156,8 +156,7 @@ static int hex_digit(char c) {
     return -1;
 }
 
-// The path of a file: address, or 0 for another address or one that doesn't fit.
-static int64_t path_of_uri(const char *uri, uint8_t *out, size_t cap) {
+int64_t bungur_linux_uri_path(const char *uri, uint8_t *out, size_t cap) {
     if (strncmp(uri, "file://", 7) != 0) return 0;
     const char *p = strchr(uri + 7, '/');
     size_t n = 0;
@@ -200,7 +199,7 @@ int64_t bungur_linux_pick(int32_t kind, const uint8_t *text, size_t len, uint8_t
             if (dbus_message_iter_get_arg_type(&list) == DBUS_TYPE_STRING) {
                 const char *uri;
                 dbus_message_iter_get_basic(&list, &uri);
-                done = path_of_uri(uri, out, cap);
+                done = bungur_linux_uri_path(uri, out, cap);
             }
         }
         if (r) dbus_message_unref(r);

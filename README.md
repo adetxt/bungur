@@ -28,6 +28,7 @@ Written in [Blood](https://github.com/anomalyco/blood). The Mac app is 6.4 MB.
 
 - Tabs in a sidebar, which you can drag, colour and put in groups that fold. Hide the sidebar and they move to the top.
 - Splits that you can resize, zoom and even out with keys.
+- Files that you drop on a terminal, such as images for Claude Code, arrive there as paths.
 - A panel that creates, opens and removes git worktrees, and never force-removes one.
 - The branch, its changed lines and its pull request in the title bar.
 - What is left of your Claude and Codex subscriptions, read with the logins those tools already keep. You can turn it off.

@@ -27,7 +27,7 @@ void bungur_mac_start(void) {
 }
 int64_t bungur_mac_next(uint8_t *buf, size_t cap) {
     static const char event[] = "{\"e\":\"reload\"}";
-    if (!g_reload || cap < sizeof event) return 0;
+    if (!g_reload || cap < sizeof event) return bungur_linux_dropped(buf, cap);
     g_reload = 0;
     memcpy(buf, event, sizeof event - 1);
     return (int64_t)(sizeof event - 1);
@@ -69,7 +69,7 @@ int32_t bungur_mac_hides_input(int32_t fd) {
 }
 
 void bungur_mac_popup(uint64_t id, double x, double y, const uint8_t *json, size_t len) { (void)id; (void)x; (void)y; (void)json; (void)len; }
-void bungur_mac_tag(uint64_t id) { (void)id; }
+void bungur_mac_tag(uint64_t id) { bungur_linux_window_made(id); }
 int32_t bungur_mac_frame(uint64_t id, double *box, size_t n, int32_t set) { (void)id; (void)box; (void)n; (void)set; return 0; }
 void bungur_mac_front(uint64_t id) { (void)id; }
 void bungur_mac_hide_pointer(void) {}
