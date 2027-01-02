@@ -62,10 +62,10 @@ fn perform(job: Job, done: std.sync.Channel<Done>, around: Around) -> Done needs
         .DropTree { repo, path } => .TreeDone { found: match drop_tree(repo, path) { .Ok(_) => load_repo(repo), .Err(e) => .Err(e) } }
         .Prune { repo } => .TreeDone { found: match git(repo, ["worktree", "prune"]) { .Ok(_) => load_repo(repo), .Err(e) => .Err(e) } }
         .Pick { what, title, button, from, after } => .Picked { after: after.clone(), path: linux_pick(what, title, button, from) }
-        .Check => .Check { found: check_release(VERSION) }
+        .Check => .Check { found: check_release(VERSION, around) }
         .Fetch { release, folder, bundle } => {
             let version = release.version.clone()
-            match download(release, folder) {
+            match download(release, folder, around) {
                 .Err(why) => .Staged { version, found: .Err(why) }
                 .Ok(package) => {
                     let found = stage(package, bundle, folder, done)
