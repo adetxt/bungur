@@ -523,7 +523,7 @@ fn App.read_shells(mut a: App, mut conns: Conns) -> bool needs { Desk } {
         let pulse = conns.read(pane, mut a.scratch, READ_MAX, std.sys.Clock.now() + READ_NS)
         let now = std.sys.Clock.now()
         if a.scratch.len() > 0 {
-            a.lives[li].win.panes[p].state.feed_deferred(a.scratch.view_of(), now, mut a.actions)
+            a.lives[li].win.panes[p].state.feed_local_deferred(a.scratch.view_of(), now, a.image_files, mut a.actions)
             a.owner(li, pane)
             if a.cfg.follow_output && a.lives[li].win.panes[p].state.term.viewport_offset() > 0 { a.lives[li].win.panes[p].state.term.scroll(.Bottom) }
             if a.lives[li].win.panes[p].follow_command(now) is .Some((code, took)) {

@@ -5,7 +5,7 @@ namespace bungur
 pub extern service Tty { fn tcgetpgrp(fd: i32) -> i32 = "tcgetpgrp" }
 
 /// Everything the running app reaches outside itself.
-pub layer Desk = { ui.WindowHost, pty.PtySys, std.os.Libc, Tty, Mac, Waker, Linux, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host }
+pub layer Desk = { ui.WindowHost, pty.PtySys, std.os.Libc, Tty, Mac, Waker, Linux, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, termview.KittyTransferSys }
 
 /// Host event kind that says a shell has written something.
 pub const EV_SHELL: u32 = 900u32
@@ -90,6 +90,8 @@ pub struct App {
     /// Input is waiting for a shell to take it.
     pub unsent: bool = false
     pub scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Which files programs may show as images by naming a path, as Claude Code and Codex do.
+    pub image_files: termview.KittyTransferLimits = termview.KittyTransferLimits.none()
     pub shared: Shared = Shared {}
     pub todo: Vec<Job> = []
     /// The system-wide keys that the Linux desktop was asked for.
