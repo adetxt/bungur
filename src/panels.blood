@@ -351,9 +351,11 @@ fn draw_page(w: Win, l: Look, p: Page, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(l.side) })
     let rule = v.style(ui.Style { bg: .Some(l.line) })
     let wide = w.w >= 760.0
+    // Clear of the window buttons, which macOS draws over the content unless the title bar is native.
+    let lead: f32 = if on_mac() && w.top() > 0.0 && !w.system_title { LEAD } else { 16.0 }
     v.col("page", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
         hold(mut v)
-        v.row("top", ui.Box { w: .Fill, h: pt(48.0), align: .Center, style: if wide { side } else { page }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: pt(48.0), align: .Center, style: if wide { side } else { page }, pad: ui.Insets { left: lead, right: 16.0 } }) { mut v =>
             let back = v.style(ui.Style { hover_bg: .Some(l.chosen), radius: 5.0 })
             v.row("back", ui.Box { w: .Hug, h: pt(26.0), gap: 6.0, align: .Center, style: back, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                 v.on_click(Msg.Settings(.Back))
