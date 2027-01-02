@@ -169,6 +169,31 @@ pub fn detect_install_from(is_mac: bool, exe_path: str, arch: str, appdir: str, 
     Install { kind: .Other, arch: arch.clone() }
 }
 
+/// Commit and date written into packaged builds.
+@derive(Eq, Show)
+pub struct BuildInfo { pub commit: str = "", pub date: str = "" }
+
+/// Parses `commit=...` and `date=...` lines from a `build-info` file.
+pub fn parse_build_info(text: str) -> BuildInfo {
+    let out = BuildInfo {}
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("commit=") { out.commit = t[7..t.len()].trim() }
+        if t.starts_with("date=") { out.date = t[5..t.len()].trim() }
+    }
+    out
+}
+
+/// Reads build metadata packaged beside the executable (macOS Resources or Linux share/bungur).
+pub fn read_build_info() -> BuildInfo needs { std.sys.Fs, std.sys.Process } {
+    let raw_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return BuildInfo {} }
+    let exe = std.sys.Fs.resolve(raw_exe) catch { std.sys.IoError { .. } => raw_exe }
+    let bin = std.path.parent(exe) catch { NotFound => return BuildInfo {} }
+    let prefix = std.path.parent(bin) catch { NotFound => return BuildInfo {} }
+    let path = if on_mac() { "$prefix/Resources/build-info" } else { "$prefix/share/bungur/build-info" }
+    parse_build_info(read_file(path) ?? "")
+}
+
 /// Reads the packaging marker placed at `<prefix>/share/bungur/install-kind`, if any.
 fn read_install_marker(exe_path: str) -> str needs { std.sys.Fs } {
     let bin = std.path.parent(exe_path) catch { NotFound => return "" }

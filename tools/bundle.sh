@@ -56,6 +56,9 @@ kind() {
     echo "</array></dict>"
 }
 
+commit=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+build_date=$(date -u +%Y-%m-%d)
+printf 'commit=%s\ndate=%s\n' "$commit" "$build_date" > "$app/Contents/Resources/build-info"
 why="A program running within Bungur would like to use"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -70,6 +73,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$version</string>
+<key>BungurCommit</key><string>$commit</string>
+<key>BungurBuildDate</key><string>$build_date</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 <key>NSHighResolutionCapable</key><true/>

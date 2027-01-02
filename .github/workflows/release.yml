@@ -155,10 +155,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+
       - uses: actions/download-artifact@v5
         with:
           path: files
           merge-multiple: true
+
+      - name: Checksum and sign release files
+        # BUNGUR_RELEASE_SIGNING_KEY: base64 of the raw 32-byte Ed25519 seed.
+        env:
+          BUNGUR_RELEASE_SIGNING_KEY: ${{ secrets.BUNGUR_RELEASE_SIGNING_KEY }}
+        run: |
+          (cd files && sha256sum *.dmg *.deb *.AppImage > SHA256SUMS.txt)
+          if [ -n "$BUNGUR_RELEASE_SIGNING_KEY" ]; then
+            python3 tools/sign-sums.py files/SHA256SUMS.txt files/SHA256SUMS.txt.sig
+          fi
 
       - name: Put the files on the release
         env:
@@ -167,7 +179,6 @@ jobs:
           NOTARIZED: ${{ needs.mac.outputs.notarized }}
         run: |
           cd files
-          sha256sum *.dmg *.deb *.AppImage > SHA256SUMS.txt
           {
             echo "## Which file"
             echo
