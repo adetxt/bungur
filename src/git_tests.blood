@@ -14,3 +14,41 @@ test "a new worktree's folder comes from its branch unless a name is typed" {
     t.name = Line.of("side")
     assert t.target() == "/w/app/side"
 }
+
+test "existing branches are filtered and only count once one is picked" {
+    let r = Repo { root: "/src/app", branches: ["main", "feature/tabs", "fix/bus"] }
+    let t = Tree { busy: false, repo: .Some(r), fresh: false }
+    assert !t.ready()
+    assert t.offers().len() == 3
+    t.search = Line.of("TABS")
+    let found = t.offers()
+    assert found.len() == 1
+    assert found[0] == "feature/tabs"
+    t.existing = "feature/tabs"
+    assert t.ready()
+    t.search = Line.of("fix")
+    settle_choice(mut t)
+    assert t.existing.is_empty()
+    assert !t.ready()
+}
+
+test "a repository covers folders inside its main checkout and its linked worktrees" {
+    let r = Repo { root: "/src/app", trees: [Worktree { path: "/src/app", main: true }, Worktree { path: "/w/app/side", branch: "side" }] }
+    assert r.covers("/src/app/src")
+    assert r.covers("/w/app/side/src")
+    assert !r.covers("/w/app/other")
+}
+
+test "a worktree that cannot be removed says why" {
+    let clean = Worktree { path: "/w/app/x", branch: "x", checked: true }
+    assert worktree_blocked(clean, false) == ""
+    assert worktree_notes(clean, false) == "Clean"
+    let dirty = Worktree { path: "/w/app/x", branch: "x", checked: true, dirty: true }
+    assert worktree_blocked(dirty, false) == "Uncommitted changes"
+    let ignored = Worktree { path: "/w/app/x", branch: "x", checked: true, ignored: true }
+    assert worktree_blocked(ignored, false) == "Ignored files"
+    let open = Worktree { path: "/w/app/x", branch: "x", checked: true }
+    assert worktree_blocked(open, true) == "Open in tab"
+    let main = Worktree { path: "/src/app", branch: "main", main: true, checked: true }
+    assert worktree_blocked(main, false) == "Main checkout"
+}

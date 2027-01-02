@@ -22,7 +22,14 @@ pub fn load_repo(folder: str) -> Result<Repo, str> needs { std.sys.Process, std.
     let text = match git(folder, ["worktree", "list", "--porcelain", "-z"]) { .Ok(t) => t, .Err(e) => return .Err(e) }
     let trees = parse_worktrees(text)
     if trees.is_empty() { return .Err("Git returned no worktrees.") }
-    for i in 0..trees.len() { trees[i].path = real_path(trees[i].path) }
+    for i in 0..trees.len() {
+        trees[i].path = real_path(trees[i].path)
+        if trees[i].main || trees[i].bare || trees[i].missing { continue }
+        let (dirty, ignored) = tree_state(trees[i].path)
+        trees[i].dirty = dirty
+        trees[i].ignored = ignored
+        trees[i].checked = true
+    }
     let names = match git(folder, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"]) { .Ok(t) => t, .Err(e) => return .Err(e) }
     let branches: Vec<str> = []
     for b in names.lines() { if !b.is_empty() { branches.push(b.clone()) } }
@@ -91,24 +98,25 @@ pub fn drop_tree(root: str, path: str) -> Result<(), str> needs { std.sys.Proces
     match git(repo.root, ["worktree", "remove", "--", target]) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
 }
 
-/// The New Worktree popover.
+/// The New Worktree form, shown inside the Manage Worktrees sheet.
 pub struct Tree {
     /// The folder the terminal is in, and the repository once it is known.
-    pub folder: str
+    pub folder: str = ""
     pub repo: Option<Repo> = .None
+    /// Loading the repository, or creating the worktree.
     pub busy: bool = true
+    /// A creation request is in flight.
+    pub making: bool = false
+    /// A new branch is made, not an existing one checked out.
     pub fresh: bool = true
     pub branch: Line = Line {}
+    pub search: Line = Line {}
     pub existing: str = ""
     pub name: Line = Line {}
     /// Whether the folder name has the keys, not the branch name.
     pub naming: bool = false
-    pub options: bool = false
-    pub listing: bool = false
     pub problem: str = ""
-    pub parent: str
-    pub x: f32 = 0.0
-    pub y: f32 = 0.0
+    pub parent: str = ""
 }
 
 pub fn Tree.chosen(t: Tree) -> str { if t.fresh { t.branch.text.trim() } else { t.existing.clone() } }
@@ -120,9 +128,28 @@ pub fn Tree.folder_name(t: Tree) -> str {
 
 pub fn Tree.target(t: Tree) -> str { "${t.parent}/${if t.repo is .Some(r) { base_name(r.root) } else { "" }}/${t.folder_name()}" }
 
-pub fn Tree.ready(t: Tree) -> bool { t.repo is .Some(_) && !t.busy && !t.chosen().is_empty() }
+/// Existing branches that are free and match the filter.
+pub fn Tree.offers(t: Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(r) = t.repo else { return out }
+    let q = std.text.ascii_lower_str(t.search.text.trim())
+    for b in r.free() {
+        if q.is_empty() || std.text.ascii_lower_str(b).contains(q) { out.push(b.clone()) }
+    }
+    out
+}
 
-pub enum TreeStep { Swap, List, Take(str), Options, Branch, Name, Create }
+/// Drops a chosen branch that the filter no longer shows.
+fn settle_choice(mut t: Tree) {
+    if t.fresh || t.existing.is_empty() { return }
+    let ok = false
+    for b in t.offers() { if b == t.existing { ok = true } }
+    if !ok { t.existing = "" }
+}
+
+pub fn Tree.ready(t: Tree) -> bool { t.repo is .Some(_) && !t.busy && !t.making && !t.chosen().is_empty() }
+
+pub enum TreeStep { NewBranch, OldBranch, Take(str), Branch, Name, Create }
 
 /// The Manage Worktrees sheet.
 pub struct Trees {
@@ -135,9 +162,12 @@ pub struct Trees {
     /// Repositories picked by hand, and the worktree waiting for a yes: repository and path.
     pub added: Vec<str> = []
     pub removing: Option<(str, str)> = .None
+    /// Whether the sheet shows the New Worktree form instead of the list.
+    pub creating: bool = false
+    pub tree: Tree = Tree {}
 }
 
-pub enum ListStep { Refresh, List, Only(str), Choose, Prune(str), Open(str), AskRemove { repo: str, path: str }, Remove, Keep, Done }
+pub enum ListStep { Refresh, List, Only(str), Choose, PickRepo(str), New, Back, Prune(str), Open(str), AskRemove { repo: str, path: str }, Remove, Keep, Done }
 
 /// Where worktrees go unless another folder was chosen.
 pub fn App.trees_root(a: App) -> str { if a.saved.worktree_root.is_empty() { "${a.paths.home}/worktrees" } else { a.saved.worktree_root.clone() } }
@@ -145,10 +175,9 @@ pub fn App.trees_root(a: App) -> str { if a.saved.worktree_root.is_empty() { "${
 pub fn App.open_tree(mut a: App, li: u64) {
     let folder = a.here_always(li)
     let parent = a.trees_root()
-    let (x, y): (f32, f32) = if a.lives[li].scene.rect_of(plus_id(a.lives[li].win)) is .Some(r) { (r.x, r.bottom() + 4.0) } else { (a.lives[li].win.side() + 12.0, a.lives[li].win.top() + 4.0) }
-    a.lives[li].win.modal = Modal.Tree(Tree { folder: folder.clone(), parent, x, y })
+    a.lives[li].win.modal = Modal.Trees(Trees { creating: true, tree: Tree { folder: folder.clone(), parent } })
     a.lives[li].dirty = true
-    a.todo.push(Job.Repo { folder })
+    a.find_repos([])
 }
 
 pub fn App.open_trees(mut a: App, li: u64) {
@@ -173,26 +202,37 @@ fn App.find_repos(mut a: App, extra: [str]) {
 /// Whether `folder` is `tree` or inside it.
 pub fn inside(folder: str, tree: str) -> bool { folder == tree || folder.starts_with("$tree/") }
 
+/// Whether the repository has a checkout at or above `folder`.
+pub fn Repo.covers(r: Repo, folder: str) -> bool {
+    for t in r.trees { if inside(folder, t.path) { return true } }
+    false
+}
+
 pub fn App.step_tree(mut a: App, li: u64, step: TreeStep) {
     let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
-    let .Tree(got) = move modal else { return }
+    let .Trees(got) = move modal else { return }
     let t = got
-    let was = t.listing
-    t.listing = false
-    match step {
-        .Swap => { t.fresh = !t.fresh; t.naming = false; t.problem = "" }
-        .List => t.listing = !was
-        .Take(b) => t.existing = b.clone()
-        .Options => { t.options = !t.options; if !t.options { t.naming = false } }
-        .Branch => t.naming = false
-        .Name => t.naming = true
-        .Create => if t.ready() {
-            t.busy = true
-            t.problem = ""
-            a.todo.push(Job.AddTree { folder: t.folder.clone(), root: t.parent.clone(), name: t.folder_name(), branch: t.chosen(), fresh: t.fresh })
+    if t.creating && !t.tree.making {
+        match step {
+            .NewBranch => { t.tree.fresh = true; t.tree.naming = false; t.tree.problem = "" }
+            .OldBranch => { t.tree.fresh = false; t.tree.naming = false; t.tree.problem = ""; settle_choice(mut t.tree) }
+            .Take(b) => { t.tree.existing = b.clone(); t.tree.problem = "" }
+            .Branch => t.tree.naming = false
+            .Name => t.tree.naming = true
+            .Create => {
+                if t.tree.ready() {
+                    t.tree.busy = true
+                    t.tree.making = true
+                    t.tree.problem = ""
+                    a.todo.push(Job.AddTree { folder: t.tree.folder.clone(), root: t.tree.parent.clone(), name: t.tree.folder_name(), branch: t.tree.chosen(), fresh: t.tree.fresh })
+                } else if !t.tree.busy {
+                    if t.tree.repo is .None { t.tree.problem = "Choose a repository first." }
+                    else if t.tree.chosen().is_empty() { t.tree.problem = if t.tree.fresh { "Enter a branch name." } else { "Choose a branch from the list." } }
+                }
+            }
         }
     }
-    a.lives[li].win.modal = Modal.Tree(t)
+    a.lives[li].win.modal = Modal.Trees(t)
 }
 
 pub fn App.step_trees(mut a: App, mut conns: Conns, li: u64, step: ListStep) needs { Desk } {
@@ -206,7 +246,34 @@ pub fn App.step_trees(mut a: App, mut conns: Conns, li: u64, step: ListStep) nee
         .Refresh => if !t.busy { t.busy = true; t.problem = ""; a.find_repos(t.added) }
         .List => t.listing = !was
         .Only(r) => t.only = r.clone()
-        .Choose => a.ask_path(.Folder, "Choose a Git repository to manage its worktrees.", "Choose", a.here_always(li), .Repository(a.lives[li].win.id))
+        .Choose => a.ask_path(.Folder, "Choose a Git repository.", "Choose", a.here_always(li), .Repository(a.lives[li].win.id))
+        .PickRepo(root) => if t.creating {
+            for i in 0..t.repos.len() {
+                if t.repos[i].root == root {
+                    t.tree.repo = .Some(t.repos[i].clone())
+                    t.tree.folder = t.repos[i].root.clone()
+                    t.tree.busy = false
+                    t.tree.problem = ""
+                    settle_choice(mut t.tree)
+                }
+            }
+        }
+        .New => if !t.busy {
+            let folder = if !t.only.is_empty() { t.only.clone() } else { a.here_always(li) }
+            t.tree = Tree { folder: folder.clone(), parent: a.trees_root(), busy: false }
+            let here = real_path(folder)
+            for i in 0..t.repos.len() {
+                if t.tree.repo is .None && t.repos[i].covers(here) { t.tree.repo = .Some(t.repos[i].clone()) }
+            }
+            t.creating = true
+            t.removing = .None
+            t.problem = ""
+        }
+        .Back => if t.creating && !t.tree.making {
+            t.creating = false
+            t.tree = Tree {}
+            t.problem = ""
+        }
         .Prune(repo) => if !t.busy { next = .Some(Job.Prune { repo: repo.clone() }) }
         .Open(path) => if exists(path) { a.new_tab(mut conns, li, Begin { cwd: path.clone() }); return } else { t.problem = "This worktree directory is unavailable. Refresh the list and try again." }
         .AskRemove { repo, path } => t.removing = .Some((repo.clone(), path.clone()))
@@ -215,7 +282,7 @@ pub fn App.step_trees(mut a: App, mut conns: Conns, li: u64, step: ListStep) nee
             if t.removing is .Some((repo, path)) {
                 let used = false
                 for f in a.folders() { if inside(real_path(f), path) { used = true } }
-                if used { t.problem = "A terminal is still using this worktree. Close it or change its directory before removing the worktree." } else { next = .Some(Job.DropTree { repo: repo.clone(), path: path.clone() }) }
+                if used { t.problem = "A terminal is still open in this worktree. Close it or change its directory before removing the worktree." } else { next = .Some(Job.DropTree { repo: repo.clone(), path: path.clone() }) }
             }
             t.removing = .None
         }
@@ -226,46 +293,52 @@ pub fn App.step_trees(mut a: App, mut conns: Conns, li: u64, step: ListStep) nee
 }
 
 /// Hands git's answer to the panel that is waiting for it. `.Some` is a window and the worktree to open there.
-pub fn App.tree_answer(mut a: App, d: Done) -> Option<(u64, str)> {
+pub fn App.tree_answer(mut a: App, d: Done) -> Option<(u64, str)> needs { std.sys.Fs } {
     for li in 0..a.lives.len() {
         let modal = std.mem.replace(mut a.lives[li].win.modal, Modal.None)
         a.lives[li].win.modal = match move modal {
-            .Tree(got) => {
-                let t = got
-                if d is .Repo { found } {
-                    t.busy = false
-                    if found is .Ok(r) {
-                        let free = r.free()
-                        t.existing = if free.is_empty() { "" } else { free[0].clone() }
-                        t.repo = .Some(r.clone())
-                    }
-                }
-                if d is .TreeMade { made } {
-                    a.lives[li].dirty = true
-                    match made {
-                        .Ok(path) => return .Some((li, path.clone()))
-                        // A folder that is taken is put right under Options.
-                        .Err(e) => { t.busy = false; t.problem = e.clone(); t.options = true }
-                    }
-                }
-                Modal.Tree(t)
-            }
             .Trees(got) => {
                 let t = got
-                if d is .Repos { found } { t.busy = false; t.repos = found.clone() }
+                if d is .Repos { found } {
+                    t.busy = false
+                    t.repos = found.clone()
+                    if t.creating && t.tree.busy {
+                        t.tree.busy = false
+                        let here = real_path(t.tree.folder)
+                        for i in 0..t.repos.len() {
+                            if t.tree.repo is .None && t.repos[i].covers(here) { t.tree.repo = .Some(t.repos[i].clone()) }
+                        }
+                    }
+                }
                 // The answer about a repository picked by hand.
                 if d is .Repo { found } {
                     t.busy = false
                     match found {
                         .Ok(r) => {
-                            t.added.push(r.root.clone())
-                            t.only = r.root.clone()
                             let known = false
                             for i in 0..t.repos.len() { if t.repos[i].root == r.root { t.repos[i] = r.clone(); known = true } }
                             if !known { t.repos.push(r.clone()) }
                             std.sort.sort_by_key(mut t.repos, { x => std.text.ascii_lower_str(x.root) })
+                            if t.creating {
+                                t.tree.repo = .Some(r.clone())
+                                t.tree.folder = r.root.clone()
+                                t.tree.busy = false
+                                t.tree.problem = ""
+                                settle_choice(mut t.tree)
+                            } else {
+                                t.added.push(r.root.clone())
+                                t.only = r.root.clone()
+                            }
                         }
-                        .Err(e) => t.problem = e.clone()
+                        .Err(e) => { if t.creating { t.tree.problem = e.clone(); t.tree.busy = false } else { t.problem = e.clone() } }
+                    }
+                }
+                if d is .TreeMade { made } {
+                    a.lives[li].dirty = true
+                    t.tree.making = false
+                    match made {
+                        .Ok(path) => return .Some((li, path.clone())),
+                        .Err(e) => { t.tree.busy = false; t.tree.problem = e.clone() }
                     }
                 }
                 if d is .TreeDone { found } {

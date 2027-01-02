@@ -217,7 +217,7 @@ pub fn App.submit(mut a: App, li: u64) {
 pub fn App.dismiss(mut a: App, li: u64) {
     if a.lives[li].win.modal is .Rename { .. } { a.submit(li); return }
     // A worktree that is being made is waited for.
-    if a.lives[li].win.modal is .Tree(t) && t.busy && t.repo is .Some(_) { return }
+    if a.lives[li].win.modal is .Trees(t) && t.creating && t.tree.making { return }
     a.lives[li].win.modal = .None
     a.lives[li].dirty = true
 }
@@ -229,7 +229,7 @@ pub fn App.modal_key(mut a: App, mut conns: Conns, li: u64, c: Chord) needs { De
     if c.key == .Escape {
         match a.lives[li].win.modal {
             .Clip { .. } => a.clip_answer(mut conns, li, false)
-            .Trees(t) => if t.removing is .Some(_) { a.step_trees(mut conns, li, ListStep.Keep) } else { a.step_trees(mut conns, li, ListStep.Done) }
+            .Trees(t) => if t.removing is .Some(_) { a.step_trees(mut conns, li, ListStep.Keep) } else if t.creating { a.step_trees(mut conns, li, ListStep.Back) } else { a.step_trees(mut conns, li, ListStep.Done) }
             _ => a.dismiss(li)
         }
         return
@@ -239,12 +239,9 @@ pub fn App.modal_key(mut a: App, mut conns: Conns, li: u64, c: Chord) needs { De
             .Menu { at: i, .. } => if i is .Some(n) { a.pick(mut conns, li, n) }
             .Picker { at: i, .. } => if i is .Some(n) { a.pick(mut conns, li, n) } else { a.lives[li].win.modal = .None }
             .Prompt { .. } | .Rename { .. } => a.submit(li)
-            // Enter in the folder's field does nothing.
-            .Tree(t) if t.naming => {}
             .Confirm { .. } => a.apply(mut conns, li, Msg.Confirmed)
             .Clip { .. } => a.clip_answer(mut conns, li, true)
-            .Tree(_) => a.step_tree(li, TreeStep.Create)
-            .Trees(t) => if t.removing is .Some(_) { a.step_trees(mut conns, li, ListStep.Remove) }
+            .Trees(t) => if t.removing is .Some(_) { a.step_trees(mut conns, li, ListStep.Remove) } else if t.creating { a.step_tree(li, TreeStep.Create) }
             .Notice { .. } => a.lives[li].win.modal = .None
             _ => {}
         }
@@ -273,10 +270,12 @@ pub fn App.modal_key(mut a: App, mut conns: Conns, li: u64, c: Chord) needs { De
             let _ = line.key(c)
             Modal.Rename { group, line }
         }
-        .Tree(got) => {
+        .Trees(got) => {
             let t = got
-            if c.key == .Tab && t.options { t.naming = !t.naming && t.fresh || !t.fresh } else if t.naming { let _ = t.name.key(c) } else if t.fresh { let _ = t.branch.key(c) }
-            Modal.Tree(t)
+            if t.creating && !t.tree.making {
+                if c.key == .Tab { t.tree.naming = !t.tree.naming } else if t.tree.naming { let _ = t.tree.name.key(c) } else if t.tree.fresh { let _ = t.tree.branch.key(c) } else { let _ = t.tree.search.key(c); settle_choice(mut t.tree) }
+            }
+            Modal.Trees(t)
         }
         other => other
     }
@@ -356,10 +355,12 @@ pub fn App.modal_text(mut a: App, li: u64, text: str) {
             line.insert(text)
             Modal.Rename { group, line }
         }
-        .Tree(got) => {
+        .Trees(got) => {
             let t = got
-            if t.naming { t.name.insert(text) } else if t.fresh { t.branch.insert(text) }
-            Modal.Tree(t)
+            if t.creating && !t.tree.making {
+                if t.tree.naming { t.tree.name.insert(text) } else if t.tree.fresh { t.tree.branch.insert(text) } else { t.tree.search.insert(text); settle_choice(mut t.tree) }
+            }
+            Modal.Trees(t)
         }
         .Settings(got) => {
             let p = got
