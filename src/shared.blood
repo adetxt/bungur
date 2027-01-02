@@ -137,16 +137,26 @@ pub fn App.start_check(mut a: App, quiet: bool) {
 pub fn App.updates_folder(a: App) -> str { "${a.paths.data}/updates" }
 
 /// Fetches the release that was found.
-pub fn App.start_update(mut a: App) needs { std.sys.Fs, std.os.Libc } {
+pub fn App.start_update(mut a: App) {
     let .Found { release: r } = a.shared.update else { return }
     let release = r.clone()
-    let .Some(bundle) = running_bundle() else {
-        a.shared.update = .Failed { why: "Only the installed app can update itself." }
+    if !a.install.can_self_update() {
+        a.shared.update = .Failed { why: "Only the installed app or AppImage can update itself." }
+        a.stale = true
+        return
+    }
+    if !release.installable {
+        a.shared.update = .Failed { why: "This release cannot be installed automatically. Open the release page instead." }
+        a.stale = true
+        return
+    }
+    if !a.owns_socket {
+        a.shared.update = .Failed { why: "Another Bungur window owns the session. Update from that window." }
         a.stale = true
         return
     }
     a.shared.update = .Downloading { release: release.clone(), got: 0 }
-    a.todo.push(Job.Fetch { release, folder: a.updates_folder(), bundle })
+    a.todo.push(Job.Fetch { release, folder: a.updates_folder(), install: a.install.clone() })
     a.stale = true
 }
 
@@ -200,9 +210,13 @@ pub fn App.took(mut a: App, move d: Done) needs { std.sys.Clock, std.sys.Fs, Mac
             match found {
                 .Ok(r) => {
                     a.saved.last_check = wall
-                    a.shared.update = match r {
-                        .Some(release) => Update.Found { release }
-                        .None => if quiet { Update.Idle } else { Update.UpToDate { since: wall } }
+                    match r {
+                        .Some(release) => {
+                            let auto_dl = a.cfg.auto_update == "download" && release.installable && a.install.can_self_update() && a.owns_socket
+                            a.shared.update = Update.Found { release }
+                            if auto_dl { a.start_update() }
+                        }
+                        .None => a.shared.update = if quiet { Update.Idle } else { Update.UpToDate { since: wall } }
                     }
                 }
                 .Err(why) => a.shared.update = if quiet { Update.Idle } else { Update.Failed { why } }
@@ -214,7 +228,6 @@ pub fn App.took(mut a: App, move d: Done) needs { std.sys.Clock, std.sys.Fs, Mac
             // Cancelled meanwhile: the message is dropped.
             if a.shared.update is .Downloading { .. } || a.shared.update is .Preparing(_) {
                 a.shared.update = match found { .Ok(staged) => Update.Ready { staged, version }, .Err(why) => Update.Failed { why } }
-                a.swap_soon = a.shared.update is .Ready { .. }
                 a.stale = true
             }
         }

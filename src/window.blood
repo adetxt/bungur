@@ -119,6 +119,7 @@ pub enum Msg {
     ForceWindow
     ForceAll
     ForceQuit
+    ForceRestart
 }
 
 @derive(Copy, Eq, Show)

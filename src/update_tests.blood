@@ -137,18 +137,37 @@ test "sizes" {
     assert file_size(900) == "900 bytes" && file_size(4_321_000) == "4.3 MB" && file_size(1_500_000_000) == "1.50 GB"
 }
 
-test "the swap puts the new app in place" {
+test "direct swap succeeds and rolls back on failure, including paths with spaces" {
     provide { std.sys.Host } {
         try {
-            let t = std.r#test.TempDir.with_prefix("bungur")?
+            let t = std.r#test.TempDir.with_prefix("bungur swap")?
             let root = t.path()
-            std.sys.write_text("$root/App", "old")?
-            std.sys.write_text("$root/new", "new")?
-            // No process has this number, so the helper does not wait. `touch` stands in for `open`.
-            assert start_swap(4_000_000u32, "$root/App", "$root/new", "/usr/bin/touch")
-            let until = std.sys.Clock.now() + 10 * SECOND
-            while exists("$root/new") || exists("$root/new.previous") || !exists("$root/App") { if std.sys.Clock.now() > until { break } }
-            assert read_file("$root/App") == .Some("new")
+            // AppImage atomic replace + backup cleanup via run_finish_update
+            std.sys.write_text("$root/Bungur App.AppImage", "old-appimage")?
+            std.sys.write_text("$root/.Bungur App.AppImage.update", "new-appimage")?
+            assert run_finish_update(["4000000", "appimage", "$root/Bungur App.AppImage", "$root/.Bungur App.AppImage.update", "$root/.Bungur App.AppImage.update.previous", "--opener", "/usr/bin/touch"]) == 0u8
+            assert read_file("$root/Bungur App.AppImage") == .Some("new-appimage")
+            assert !exists("$root/.Bungur App.AppImage.update")
+            assert !exists("$root/.Bungur App.AppImage.update.previous")
+
+            // Launch failure rolls back to previous AppImage
+            std.sys.write_text("$root/.Bungur App.AppImage.update", "broken-appimage")?
+            assert run_finish_update(["4000000", "appimage", "$root/Bungur App.AppImage", "$root/.Bungur App.AppImage.update", "$root/.Bungur App.AppImage.update.previous", "--opener", "/no/such/launcher"]) == 1u8
+            assert read_file("$root/Bungur App.AppImage") == .Some("new-appimage")
+
+            // MacBundle directory swap + rollback
+            std.sys.Fs.make_dir_all("$root/Bungur App.app/Contents")?
+            std.sys.write_text("$root/Bungur App.app/Contents/v", "0.1.0")?
+            std.sys.Fs.make_dir_all("$root/.Bungur App.app.update/Contents")?
+            std.sys.write_text("$root/.Bungur App.app.update/Contents/v", "0.2.0")?
+            assert apply_swap(.MacBundle, "$root/Bungur App.app", "$root/.Bungur App.app.update", "$root/.Bungur App.app.update.previous").is_ok()
+            assert read_file("$root/Bungur App.app/Contents/v") == .Some("0.2.0")
+            rollback_swap(.MacBundle, "$root/Bungur App.app", "$root/.Bungur App.app.update.previous")
+            assert read_file("$root/Bungur App.app/Contents/v") == .Some("0.1.0")
+
+            // Missing staged file fails cleanly without disturbing target
+            assert apply_swap(.AppImage, "$root/Bungur App.AppImage", "$root/missing", "$root/bak").is_err()
+            assert read_file("$root/Bungur App.AppImage") == .Some("new-appimage")
             t.close()?
         } catch { std.sys.IoError { .. } => { assert false } }
     }

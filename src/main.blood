@@ -67,6 +67,7 @@ pub fn main() -> u8 {
 fn start() -> u8 needs { Desk, std.tasks.Tasks } {
     let given = std.os.args()
     if given.len() > 0 && given[0] == "msg" { return send_request(given[1..given.len()]) }
+    if given.len() > 0 && given[0] == "--finish-update" { return run_finish_update(given[1..given.len()]) }
     let args = match parse_args(std.os.args()) {
         .Ok(x) => x
         .Err(e) => { std.sys.Stdio.eprintln("bungur: $e. See bungur --help."); return 2u8 }
@@ -95,6 +96,10 @@ fn start() -> u8 needs { Desk, std.tasks.Tasks } {
     let replies = std.sync.Channel.new<str>(0)
     let socket = if args.shot.is_empty() && wants_socket() { socket_path() } else { "" }
     let around = look_around()
+    app.install = around.install.clone()
+    app.owns_socket = socket.is_empty() || !socket_busy(socket)
+    app.launch_data = args.data.clone()
+    app.launch_config = args.config.clone()
     scope {
         let w0 = fork { work(jobs, done, around) }
         let w1 = fork { work(jobs, done, around) }

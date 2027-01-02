@@ -886,7 +886,6 @@ fn App.swap_work(mut a: App, mut conns: Conns, jobs: std.sync.Channel<Job>, done
             a.hotkey(mut conns, a.main_window(), id)
         }
     }
-    if a.swap_soon { a.swap_soon = false; a.restart(a.main_window()) }
     for j in move std.mem.take(mut a.todo) {
         // Unbounded, so this only fails once the app is closing.
         if jobs.send(move j).is_err() { return }

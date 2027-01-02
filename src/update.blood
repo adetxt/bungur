@@ -427,41 +427,59 @@ fn bundle_id(app: str) -> str needs { std.sys.Process } {
     match run_tool("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", "$app/Contents/Info.plist"], "", 10, 4096) { .Some(r) => if r.code == 0i32 { r.out.trim() } else { "" }, .None => "" }
 }
 
+fn bundle_version(app: str) -> str needs { std.sys.Process } {
+    match run_tool("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$app/Contents/Info.plist"], "", 10, 4096) { .Some(r) => if r.code == 0i32 { r.out.trim() } else { "" }, .None => "" }
+}
+
 fn said(r: Option<Ran>) -> str { match r { .Some(x) => x.err.trim(), .None => "it did not finish" } }
 
 fn fine(r: Option<Ran>) -> bool { r is .Some(x) && x.code == 0i32 }
 
-/// Copies the app out of the disk image `package` and puts it beside `bundle`. It must be the same app and
-/// its signature must hold. `done` hears how far it is, in percent. Blocks.
-pub fn stage(package: str, bundle: str, folder: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+fn report(done: std.sync.Channel<Done>, share: u64) needs { Waker } { if done.send(Done.Prepared(share)).is_ok() { Waker.wake() } }
+
+/// Prepares a downloaded update package for `install`, verifying version and integrity. Blocks.
+pub fn stage_for(install: Install, package: str, expected_version: str, folder: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+    match install.kind {
+        .MacBundle => stage_mac(package, install.target, expected_version, folder, done)
+        .AppImage => stage_appimage(package, install.target, expected_version, done)
+        .Deb | .Other => .Err("This installation cannot update itself automatically.")
+    }
+}
+
+/// Copies the app out of the disk image `package` and puts it beside `bundle`.
+/// Accepts ad-hoc-signed Mac updates in all cases; trust comes from the Ed25519 signature on `SHA256SUMS.txt`.
+pub fn stage_mac(package: str, bundle: str, expected_version: str, folder: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+    if bundle.contains("/AppTranslocation/") { return .Err("Move bungur to your Applications folder first, then open it from there") }
     report(done, 0)
     let at = "$folder/mount"
     if (try std.sys.Fs.make_dir_all(at)).is_err() { return .Err("Couldn't prepare the update.") }
     let opened = run_tool("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", at.clone(), package.clone()], "", 120, 1_048_576)
     if !fine(opened) { return .Err("Couldn't open the update package: ${said(opened)}") }
     report(done, 20)
-    let out = stage_from(at, bundle, done)
+    let out = stage_mac_from(at, bundle, expected_version, done)
     let _ = run_tool("/usr/bin/hdiutil", ["detach", "-force", at], "", 60, 1_048_576)
     out
 }
 
-fn report(done: std.sync.Channel<Done>, share: u64) needs { Waker } { if done.send(Done.Prepared(share)).is_ok() { Waker.wake() } }
-
-fn stage_from(at: str, bundle: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+fn stage_mac_from(at: str, bundle: str, expected_version: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
     let source = ""
     let entries = try { std.sys.Fs.list(at)? } catch { std.sys.IoError { .. } => return .Err("The update does not contain an app.") }
     for e in entries { if source.is_empty() && e.name.ends_with(".app") { source = "$at/${e.name}" } }
     if source.is_empty() { return .Err("The update does not contain an app.") }
     let id = bundle_id(source)
-    if id.is_empty() { return .Err("The update does not contain a valid app.") }
-    if id != bundle_id(bundle) { return .Err("The update is for a different app.") }
+    if id != "com.adetxt.bungur" { return .Err("The update is for a different app.") }
+    let current_id = bundle_id(bundle)
+    if !current_id.is_empty() && id != current_id { return .Err("The update is for a different app.") }
+    let ver = bundle_version(source)
+    if !expected_version.is_empty() && ver != expected_version { return .Err("The downloaded app version ($ver) did not match $expected_version.") }
     report(done, 40)
     let parent = std.path.parent(bundle) catch { NotFound => return .Err("The running app has no folder.") }
     let staged = "$parent/.${base_name(bundle)}.update"
-    if (try std.sys.Fs.remove_tree(staged)).is_err() { return .Err("Bungur can't write to $parent.") }
+    if exists(staged) && (try std.sys.Fs.remove_tree(staged)).is_err() { return .Err("Bungur can't write to $parent.") }
     let copied = run_tool("/usr/bin/ditto", [source, staged.clone()], "", 300, 1_048_576)
     if !fine(copied) { return .Err("Bungur can't write to $parent: ${said(copied)}") }
     report(done, 80)
+    // Verify bundle integrity without requiring Team ID match (ad-hoc updates accepted in all cases).
     let signed = run_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.clone()], "", 120, 1_048_576)
     if !fine(signed) {
         let _ = try std.sys.Fs.remove_tree(staged)
@@ -472,21 +490,159 @@ fn stage_from(at: str, bundle: str, done: std.sync.Channel<Done>) -> Result<str,
     .Ok(staged)
 }
 
-// Waits for the old app to end, swaps the new one in, puts the old one back if that fails, and opens the result.
-// Arguments: process, bundle, staged copy, backup.
-const SWAP: str = r##"
-while kill -0 "$1" 2>/dev/null; do sleep 0.1; done
-rm -rf "$4"
-if mv "$2" "$4"; then
-    if mv "$3" "$2"; then rm -rf "$4"; else mv "$4" "$2"; fi
-fi
-"${5:-/usr/bin/open}" "$2"
-"##
+/// Stages an AppImage next to `target`, sets executable permissions, and verifies `--version`.
+pub fn stage_appimage(package: str, target: str, expected_version: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+    report(done, 10)
+    let parent = std.path.parent(target) catch { NotFound => return .Err("The running AppImage has no folder.") }
+    let staged = "$parent/.${base_name(target)}.update"
+    if exists(staged) && (try std.sys.Fs.remove(staged)).is_err() { return .Err("Bungur can't write to $parent.") }
+    let copied = try std.sys.Fs.copy_file(package, staged)
+    if copied.is_err() {
+        drop_file(staged)
+        return .Err("Bungur can't write to $parent.")
+    }
+    report(done, 50)
+    let perm = run_tool("/bin/chmod", ["0755", "--", staged.clone()], "", 10, 4096)
+    if !fine(perm) {
+        drop_file(staged)
+        return .Err("Couldn't mark the downloaded AppImage as executable.")
+    }
+    report(done, 75)
+    if !expected_version.is_empty() {
+        let check = run_tool(staged, ["--version"], "", 15, 4096)
+        let want = "bungur $expected_version"
+        let ok = check is .Some(r) && r.code == 0i32 && r.out.trim() == want
+        if !ok {
+            drop_file(staged)
+            return .Err("The downloaded AppImage did not report version $expected_version.")
+        }
+    }
+    report(done, 100)
+    .Ok(staged)
+}
 
-/// Starts the helper that swaps `staged` in once process `pid` has ended. `opener` replaces `open` in tests.
-pub fn start_swap(pid: u32, bundle: str, staged: str, opener: str) -> bool needs { std.sys.Process } {
-    let words: Vec<str> = ["/bin/sh", "-c", SWAP, "bungur-update", "$pid", bundle.clone(), staged.clone(), "$staged.previous", opener.clone()]
+fn remove_any(kind: InstallKind, path: str) needs { std.sys.Fs } {
+    if !exists(path) { return }
+    match kind {
+        .MacBundle => { let _ = try std.sys.Fs.remove_tree(path) }
+        _ => { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+/// Atomically swaps `staged` into `target`, keeping a backup at `backup` and rolling back on failure.
+pub fn apply_swap(kind: InstallKind, target: str, staged: str, backup: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !exists(staged) { return .Err("The staged update is missing.") }
+    remove_any(kind, backup)
+    match kind {
+        .MacBundle => {
+            if (try std.sys.Fs.rename(target, backup)).is_err() { return .Err("Couldn't back up the current app.") }
+            if (try std.sys.Fs.rename(staged, target)).is_err() {
+                let _ = try std.sys.Fs.rename(backup, target)
+                return .Err("Couldn't move the new app into place.")
+            }
+            .Ok(())
+        }
+        .AppImage => {
+            if (try std.sys.Fs.copy_file(target, backup)).is_err() { return .Err("Couldn't back up the current AppImage.") }
+            if (try std.sys.Fs.rename(staged, target)).is_err() {
+                drop_file(backup)
+                return .Err("Couldn't replace the AppImage.")
+            }
+            .Ok(())
+        }
+        _ => .Err("Unsupported install type for swap.")
+    }
+}
+
+/// Restores `backup` over `target` if launching the new version failed.
+pub fn rollback_swap(kind: InstallKind, target: str, backup: str) needs { std.sys.Fs } {
+    if !exists(backup) { return }
+    match kind {
+        .MacBundle => {
+            let _ = try std.sys.Fs.remove_tree(target)
+            let _ = try std.sys.Fs.rename(backup, target)
+        }
+        _ => {
+            let _ = try std.sys.Fs.rename(backup, target)
+        }
+    }
+}
+
+fn kind_arg(kind: InstallKind) -> str {
+    match kind { .MacBundle => "mac", .AppImage => "appimage", .Deb => "deb", .Other => "other" }
+}
+
+fn parse_kind_arg(text: str) -> InstallKind {
+    match text { "mac" => .MacBundle, "appimage" => .AppImage, "deb" => .Deb, _ => .Other }
+}
+
+/// Starts a detached helper process (the current bungur binary itself, no shell wrapper) to swap and relaunch.
+pub fn start_swap(pid: u32, kind: InstallKind, target: str, staged: str, opener: str, extra_args: [str]) -> bool needs { std.sys.Process } {
+    let helper = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return false }
+    let words: Vec<str> = [helper, "--finish-update", "$pid", kind_arg(kind), target.clone(), staged.clone(), "$staged.previous"]
+    if !opener.is_empty() { words.push("--opener"); words.push(opener.clone()) }
+    if !extra_args.is_empty() {
+        words.push("--")
+        for a in extra_args { words.push(a.clone()) }
+    }
     start_apart(words, "/")
+}
+
+/// Internal entry point for `bungur --finish-update <pid> <kind> <target> <staged> <backup> [--opener P] [-- args...]`.
+pub fn run_finish_update(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if args.len() < 5 { return 2u8 }
+    let pid = std.num.parse_u64(args[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2u8 }
+    let kind = parse_kind_arg(args[1])
+    let target = args[2].clone()
+    let staged = args[3].clone()
+    let backup = args[4].clone()
+    let opener = ""
+    let extra: Vec<str> = []
+    let i: u64 = 5
+    while i < args.len() {
+        if args[i] == "--opener" && i + 1 < args.len() {
+            opener = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if args[i] == "--" {
+            i += 1
+            while i < args.len() { extra.push(args[i].clone()); i += 1 }
+            break
+        }
+        i += 1
+    }
+    // Wait up to 60 seconds for the old process to exit.
+    let waited: u64 = 0
+    while pid > 0 && waited < 600 {
+        if (try std.sys.Process.kill(pid, 0i32)).is_err() { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+        waited += 1
+    }
+    if apply_swap(kind, target, staged, backup).is_err() { return 1u8 }
+    let launch: Vec<str> = []
+    if !opener.is_empty() {
+        launch.push(opener)
+        launch.push(target.clone())
+        for a in extra { launch.push(a.clone()) }
+    } else if kind == .MacBundle {
+        launch.push("/usr/bin/open")
+        launch.push("-n")
+        launch.push(target.clone())
+        if !extra.is_empty() {
+            launch.push("--args")
+            for a in extra { launch.push(a.clone()) }
+        }
+    } else {
+        launch.push(target.clone())
+        for a in extra { launch.push(a.clone()) }
+    }
+    if !start_apart(launch, "/") {
+        rollback_swap(kind, target, backup)
+        return 1u8
+    }
+    remove_any(kind, backup)
+    0u8
 }
 
 /// Whether an automatic check should run: never when `auto-update` is off, else once a day.

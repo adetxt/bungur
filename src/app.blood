@@ -109,8 +109,13 @@ pub struct App {
     pub started: bool = false
     /// Windows must be given the shared state again.
     pub stale: bool = true
-    /// An update is ready to be swapped in.
-    pub swap_soon: bool = false
+    /// How this copy of Bungur was installed (macOS bundle, AppImage, deb, or other).
+    pub install: Install = Install {}
+    /// Whether this process owns the IPC socket (only the primary instance installs updates).
+    pub owns_socket: bool = true
+    /// Launch flags to preserve across an update relaunch.
+    pub launch_data: str = ""
+    pub launch_config: str = ""
     /// The lines of the menu macOS shows, and the window it belongs to.
     pub popup: Vec<Entry> = []
     pub popup_in: u64 = 0
