@@ -8,7 +8,7 @@ pub enum Job {
     Picture { owner: str }
     Quota { provider: Provider, home: str, allowed: bool }
     Check
-    Fetch { release: Release, folder: str, bundle: str }
+    Fetch { release: Release, folder: str, install: Install }
     /// The repository `folder` is in.
     Repo { folder: str }
     /// Every repository that terminals are in, and those with worktrees under `root`.
@@ -62,13 +62,13 @@ fn perform(job: Job, done: std.sync.Channel<Done>, around: Around) -> Done needs
         .DropTree { repo, path } => .TreeDone { found: match drop_tree(repo, path) { .Ok(_) => load_repo(repo), .Err(e) => .Err(e) } }
         .Prune { repo } => .TreeDone { found: match git(repo, ["worktree", "prune"]) { .Ok(_) => load_repo(repo), .Err(e) => .Err(e) } }
         .Pick { what, title, button, from, after } => .Picked { after: after.clone(), path: linux_pick(what, title, button, from) }
-        .Check => .Check { found: check_release(VERSION) }
-        .Fetch { release, folder, bundle } => {
+        .Check => .Check { found: check_release(VERSION, around) }
+        .Fetch { release, folder, install } => {
             let version = release.version.clone()
-            match download(release, folder) {
+            match download(release, folder, around) {
                 .Err(why) => .Staged { version, found: .Err(why) }
                 .Ok(package) => {
-                    let found = stage(package, bundle, folder, done)
+                    let found = stage_for(install, package, version, folder, done)
                     drop_file(package)
                     .Staged { version, found }
                 }

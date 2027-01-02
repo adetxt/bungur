@@ -34,6 +34,15 @@ fn read_line(fd: std.os.Fd, mut held: std.bytes.Bytes) -> Option<str> needs { st
     }
 }
 
+/// True when another Bungur instance is already listening at `path`.
+pub fn socket_busy(path: str) -> bool needs { std.sys.Unix, std.sys.Fs } {
+    if path.is_empty() { return false }
+    match move (try std.sys.Unix.connect(path)) {
+        .Ok(fd) => { let _ = try std.sys.Fs.close(move fd); true }
+        .Err(_) => false
+    }
+}
+
 /// Opens the listening socket. A file left by a copy that has ended is replaced; a live one is not.
 fn open_socket(path: str) -> Result<std.os.Fd, str> needs { std.sys.Unix, std.sys.Fs } {
     let folder = std.path.parent(path) catch { NotFound => "." }

@@ -43,6 +43,9 @@ install -m 755 "$binary" "$usr/bin/bungur"
 install -m 644 "$wgpu/lib/libwgpu_native.so" "$usr/lib/bungur/"
 strip --strip-unneeded "$usr/lib/bungur/libwgpu_native.so"
 install -m 644 assets/themes.txt assets/THEMES-LICENSE.txt assets/icon.png "$usr/share/bungur/"
+commit=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+build_date=$(date -u +%Y-%m-%d)
+printf 'commit=%s\ndate=%s\n' "$commit" "$build_date" > "$usr/share/bungur/build-info"
 cp -R assets/quota "$usr/share/bungur/quota"
 cp -R assets/fonts "$usr/share/bungur/fonts"
 install -m 644 "packaging/linux/$id.desktop" "$usr/share/applications/"
@@ -68,7 +71,9 @@ Depends: libc6 (>= 2.38), libwayland-client0, libxkbcommon0, libxcb1, libxcb-ran
 Recommends: xdg-utils, libnotify-bin, zenity | kdialog, curl, git
 Description: A fast, native terminal emulator
 CONTROL
+    printf 'deb\n' > "$usr/share/bungur/install-kind"
     dpkg-deb --root-owner-group --build "$root" "$out/bungur_${version}_$debarch.deb"
+    rm -f "$usr/share/bungur/install-kind"
     rm -rf "$root/DEBIAN"
 fi
 
@@ -78,6 +83,7 @@ if [ $appimage = 1 ]; then
     cp -R "$root" "$dir"
     # appimagetool looks for the older .appdata.xml name.
     cp "$dir/usr/share/metainfo/$id.metainfo.xml" "$dir/usr/share/metainfo/$id.appdata.xml"
+    printf 'appimage\n' > "$dir/usr/share/bungur/install-kind"
     ln -s "usr/share/applications/$id.desktop" "$dir/$id.desktop"
     ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$dir/$id.png"
     ln -s usr/bin/bungur "$dir/AppRun"

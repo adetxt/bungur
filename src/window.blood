@@ -108,6 +108,7 @@ pub enum Msg {
     InstallUpdate
     DropUpdate
     Restart
+    CopyVersionInfo
     Settings(Knob)
     TreeForm(TreeStep)
     TreeList(ListStep)
@@ -119,6 +120,7 @@ pub enum Msg {
     ForceWindow
     ForceAll
     ForceQuit
+    ForceRestart
 }
 
 @derive(Copy, Eq, Show)
@@ -140,7 +142,6 @@ pub enum Modal {
     /// A group's name is typed in its own header.
     Rename { pub group: u64, pub line: Line }
     Quota(Provider)
-    Update
     About
     Settings(Page)
     /// A program wants the clipboard, or a paste looks risky.

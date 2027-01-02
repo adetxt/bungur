@@ -67,6 +67,7 @@ pub fn main() -> u8 {
 fn start() -> u8 needs { Desk, std.tasks.Tasks } {
     let given = std.os.args()
     if given.len() > 0 && given[0] == "msg" { return send_request(given[1..given.len()]) }
+    if given.len() > 0 && given[0] == "--finish-update" { return run_finish_update(given[1..given.len()]) }
     let args = match parse_args(std.os.args()) {
         .Ok(x) => x
         .Err(e) => { std.sys.Stdio.eprintln("bungur: $e. See bungur --help."); return 2u8 }
@@ -100,6 +101,13 @@ fn start() -> u8 needs { Desk, std.tasks.Tasks } {
     let replies = std.sync.Channel.new<str>(0)
     let socket = if args.shot.is_empty() && wants_socket() { socket_path() } else { "" }
     let around = look_around()
+    app.install = around.install.clone()
+    app.shared.install = around.install.clone()
+    app.shared.build = read_build_info()
+    app.owns_socket = socket.is_empty() || !socket_busy(socket)
+    app.launch_data = args.data.clone()
+    app.launch_config = args.config.clone()
+    if !args.shot.is_empty() { seed_shot_update(mut app) }
     scope {
         let w0 = fork { work(jobs, done, around) }
         let w1 = fork { work(jobs, done, around) }
@@ -298,5 +306,38 @@ fn mac_key(k: vt.Key) -> Option<u32> {
         .Up => .Some(126u32)
         .F(n) => if n >= 1u8 && n <= 12u8 { .Some(F_KEYS[n.to_u64() - 1]) } else { .None }
         _ => .None
+    }
+}
+
+/// Seeds update state for `--shot` visual verification when `BUNGUR_TEST_UPDATE_STATE` is set.
+fn seed_shot_update(mut a: App) needs { std.sys.Env } {
+    let state = (std.sys.Env.var("BUNGUR_TEST_UPDATE_STATE") ?? "").trim()
+    if state.is_empty() { return }
+    if a.shared.build.commit.is_empty() { a.shared.build = BuildInfo { commit: "f9d882f", date: "2027-01-02" } }
+    let rel = Release {
+        version: "0.2.0"
+        page: "https://github.com/$RELEASES/releases/tag/v0.2.0"
+        package: .Some(Asset { name: "Bungur-x86_64.AppImage", url: "https://github.com/$RELEASES/releases/download/v0.2.0/Bungur-x86_64.AppImage", size: 18_400_000 })
+        installable: true
+    }
+    match state {
+        "checking" => a.shared.update = .Checking { quiet: false }
+        "uptodate" => a.shared.update = .UpToDate { since: 1 }
+        "found" => a.shared.update = .Found { release: rel }
+        "found_deb" => {
+            let deb = Release {
+                version: "0.2.0"
+                page: "https://github.com/$RELEASES/releases/tag/v0.2.0"
+                package: .Some(Asset { name: "bungur_0.2.0_amd64.deb", url: "https://github.com/$RELEASES/releases/download/v0.2.0/bungur_0.2.0_amd64.deb", size: 16_000_000 })
+                installable: false
+            }
+            a.shared.install = Install { kind: .Deb, arch: "x86_64" }
+            a.shared.update = .Found { release: deb }
+        }
+        "downloading" => a.shared.update = .Downloading { release: rel, got: 9_200_000 }
+        "preparing" => a.shared.update = .Preparing(75)
+        "ready" => a.shared.update = .Ready { staged: "/tmp/staged", version: "0.2.0" }
+        "failed" => a.shared.update = .Failed { why: "Couldn't reach GitHub. Check your connection and try again." }
+        _ => {}
     }
 }
