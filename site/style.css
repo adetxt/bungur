@@ -88,7 +88,7 @@ figcaption { max-width: 72ch; margin-top: 14px; color: var(--dim) }
 .bar i { display: block; height: 100%; min-width: 4px; background: repeating-linear-gradient(-45deg, var(--far) 0 3px, transparent 3px 8px); border: 1px solid var(--near) }
 .ours .bar i { background: var(--red); border-color: var(--red) }
 .ours { font-weight: 600 }
-.w-terminal { width: 3.7% } .w-bungur { width: 6.6% } .w-angelly { width: 100% }
+.w-mac-apple { width: 43.9% } .w-mac-intel { width: 49.3% } .w-appimage-x86_64 { width: 100% } .w-appimage-aarch64 { width: 89.4% } .w-deb-amd64 { width: 99.97% } .w-deb-arm64 { width: 89.4% }
 .note { max-width: 78ch; color: var(--dim); font-size: 14px }
 
 .config { display: grid; gap: 28px; margin-top: 80px; align-items: center }
@@ -129,7 +129,7 @@ footer a { color: var(--ink) }
   .road { --pt: 12px }
   h1 { font-size: 44px; line-height: 55px }
   .downloads ul, .build { grid-template-columns: 1fr 1fr }
-  .bars > div { grid-template-columns: 190px 1fr 76px }
+  .bars > div { grid-template-columns: 240px 1fr 76px }
   .bar { grid-column: auto; grid-row: auto }
   .bars [role="cell"] { text-align: right }
 }

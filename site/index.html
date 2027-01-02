@@ -98,13 +98,16 @@
 
 <section id="size" class="wrap size">
   <h2>How much disk does it take?</h2>
-  <div class="bars" role="table" aria-label="Installed size on a Mac with an Apple chip">
-    <div role="row"><span role="rowheader">Terminal.app 2.15</span><span class="bar" aria-hidden="true"><i class="w-terminal"></i></span><span role="cell">3.6 MB</span></div>
-    <div role="row" class="ours"><span role="rowheader">Bungur 0.2.0</span><span class="bar" aria-hidden="true"><i class="w-bungur"></i></span><span role="cell">6.4 MB</span></div>
-    <div role="row"><span role="rowheader">Angelly 0.20.0</span><span class="bar" aria-hidden="true"><i class="w-angelly"></i></span><span role="cell">97 MB</span></div>
+  <div class="bars" role="table" aria-label="Installed size of Bungur 0.2.0 by platform">
+    <div role="row" class="ours"><span role="rowheader">Mac with an Apple chip</span><span class="bar" aria-hidden="true"><i class="w-mac-apple"></i></span><span role="cell">6.4 MB</span></div>
+    <div role="row" class="ours"><span role="rowheader">Mac with an Intel chip</span><span class="bar" aria-hidden="true"><i class="w-mac-intel"></i></span><span role="cell">7.1 MB</span></div>
+    <div role="row" class="ours"><span role="rowheader">Linux AppImage, x86_64</span><span class="bar" aria-hidden="true"><i class="w-appimage-x86_64"></i></span><span role="cell">14.5 MB</span></div>
+    <div role="row" class="ours"><span role="rowheader">Linux AppImage, aarch64</span><span class="bar" aria-hidden="true"><i class="w-appimage-aarch64"></i></span><span role="cell">12.9 MB</span></div>
+    <div role="row" class="ours"><span role="rowheader">Linux .deb, amd64</span><span class="bar" aria-hidden="true"><i class="w-deb-amd64"></i></span><span role="cell">14.5 MB</span></div>
+    <div role="row" class="ours"><span role="rowheader">Linux .deb, arm64</span><span class="bar" aria-hidden="true"><i class="w-deb-arm64"></i></span><span role="cell">12.9 MB</span></div>
   </div>
-  <p class="note">Measured with <code>du -sk</code> on one Mac. Angelly is the terminal Bungur replaces, by the same author; it holds
-  code for both kinds of Mac, while Bungur has a separate download for each. Apple's Terminal is smaller still.</p>
+  <p class="note">Installed size of Bungur 0.2.0, measured with <code>du -sk</code> on Linux after extracting each release download.
+  For AppImage, this is the extracted contents. The longest bar is the largest of these builds.</p>
 </section>
 
 <section id="settings" class="wrap config">
