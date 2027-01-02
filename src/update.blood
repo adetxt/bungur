@@ -242,10 +242,10 @@ fn read_install_marker(exe_path: str) -> str needs { std.sys.Fs } {
 
 /// Detects the current installation kind and CPU architecture.
 pub fn detect_install() -> Install needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let raw_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
-    let exe = if raw_exe.is_empty() { "" } else { std.sys.Fs.resolve(raw_exe) catch { std.sys.IoError { .. } => raw_exe } }
     let is_mac = on_mac()
     let arch = host_arch(is_mac)
+    let raw_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return Install { kind: .Other, arch } }
+    let exe = std.sys.Fs.resolve(raw_exe) catch { std.sys.IoError { .. } => raw_exe }
     if is_mac { return detect_install_from(true, exe, arch, "", "", false, "") }
     let marker = if exe.is_empty() { "" } else { read_install_marker(exe) }
     let appdir = std.sys.Env.var("APPDIR") ?? ""
@@ -342,12 +342,6 @@ pub fn read_release_for(r: Reply, current: str, install: Install, base_override:
         std.json.Bad { .. } => .Err("The release information from GitHub couldn't be read.")
         std.Malformed { .. } => .Err("The release information from GitHub couldn't be read.")
     }
-}
-
-/// Compatibility helper for macOS asset-ending checks in tests.
-pub fn read_release(r: Reply, current: str, ending: str) -> Result<Option<Release>, str> {
-    let arch = if ending == APPLE_PACKAGE { "apple" } else { "intel" }
-    read_release_for(r, current, Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch }, "")
 }
 
 /// Asks GitHub (or the loopback test server) for a newer release. Blocks.
@@ -712,12 +706,3 @@ pub fn run_finish_update(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs,
 /// Whether an automatic check should run: never when `auto-update` is off, else once a day.
 pub fn check_due(mode: str, last: i64, now: i64) -> bool { mode != "off" && (last <= 0 || last > now || now - last >= 86_400) }
 
-/// `4.3 MB`, as Finder counts.
-pub fn file_size(bytes: u64) -> str {
-    if bytes < 1000 { return "$bytes bytes" }
-    if bytes < 1_000_000 { return "${(bytes + 500) / 1000} KB" }
-    let tenths = (bytes + 50_000) / 100_000
-    if tenths < 10_000 { return "${tenths / 10}.${tenths % 10} MB" }
-    let hundredths = (bytes + 5_000_000) / 10_000_000
-    "${hundredths / 100}.${(hundredths % 100) / 10}${hundredths % 10} GB"
-}

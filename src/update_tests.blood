@@ -76,13 +76,13 @@ test "a release is picked for the host platform and requires signed checksums to
     // Drafts, prereleases, downgrades, path traversal, and rate limits.
     assert read_release_for(answer(json), "0.2.0", Install { kind: .AppImage, target: "/opt/Bungur.AppImage", arch: "x86_64" }, "") == .Ok(.None)
     assert read_release_for(answer(json), "0.3.0", Install { kind: .AppImage, target: "/opt/Bungur.AppImage", arch: "x86_64" }, "") == .Ok(.None)
-    assert read_release(answer("{\"tag_name\":\"v9\",\"draft\":true,\"html_url\":\"x\",\"assets\":[]}"), "0.1.0", APPLE_PACKAGE) == .Ok(.None)
-    assert read_release(answer("{\"tag_name\":\"v9\",\"prerelease\":true,\"html_url\":\"x\",\"assets\":[]}"), "0.1.0", APPLE_PACKAGE) == .Ok(.None)
-    let bad_path = read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[{\"name\":\"../a-apple.dmg\",\"browser_download_url\":\"$base/a-apple.dmg\"}]}"), "0.1.0", APPLE_PACKAGE)
+    assert read_release_for(answer("{\"tag_name\":\"v9\",\"draft\":true,\"html_url\":\"x\",\"assets\":[]}"), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "") == .Ok(.None)
+    assert read_release_for(answer("{\"tag_name\":\"v9\",\"prerelease\":true,\"html_url\":\"x\",\"assets\":[]}"), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "") == .Ok(.None)
+    let bad_path = read_release_for(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[{\"name\":\"../a-apple.dmg\",\"browser_download_url\":\"$base/a-apple.dmg\"}]}"), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "")
     assert bad_path is .Ok(.Some(r)) && r.package is .None && !r.installable
-    assert read_release(answer("nope"), "0.1.0", APPLE_PACKAGE).is_err()
-    assert read_release(Reply { status: 429u32 }, "0.1.0", APPLE_PACKAGE) == .Err("GitHub is limiting update checks right now. Try again later.")
-    assert read_release(Reply { status: 403u32, headers: "x-ratelimit-remaining:0\n" }, "0.1.0", APPLE_PACKAGE) == .Err("GitHub is limiting update checks right now. Try again later.")
+    assert read_release_for(answer("nope"), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "").is_err()
+    assert read_release_for(Reply { status: 429u32 }, "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "") == .Err("GitHub is limiting update checks right now. Try again later.")
+    assert read_release_for(Reply { status: 403u32, headers: "x-ratelimit-remaining:0\n" }, "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "") == .Err("GitHub is limiting update checks right now. Try again later.")
 }
 
 test "checksums and SHA256SUMS parsing" {
@@ -133,8 +133,8 @@ test "automatic checks run once a day" {
     assert check_due("check", 5000, 1000)
 }
 
-test "sizes" {
-    assert file_size(900) == "900 bytes" && file_size(4_321_000) == "4.3 MB" && file_size(1_500_000_000) == "1.50 GB"
+test "megabytes formatting" {
+    assert megabytes(0) == "0.0" && megabytes(4_321_000) == "4.3" && megabytes(18_400_000) == "18.4"
 }
 
 test "direct swap succeeds and rolls back on failure, including paths with spaces" {
