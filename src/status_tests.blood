@@ -107,3 +107,39 @@ test "a real checkout" {
         } catch { std.sys.IoError { .. } => { assert false } }
     }
 }
+
+test "PR details from gh and GitHub agree on totals and files" {
+    try {
+        let common = "\"title\":\"Fix\",\"additions\":8,\"deletions\":2"
+        let gh = "{\"body\":\"Details\",$common,\"changedFiles\":1,\"files\":[{\"path\":\"src/a\",\"additions\":8,\"deletions\":2}]}"
+        let d = pull_details(std.json.Cursor.new(std.bytes.of_str(gh)), false)?
+        assert d.body == "Details" && d.count == 1 && d.title == "Fix"
+        assert d.files.len() == 1 && d.files[0].path == "src/a" && d.lines == (8, 2)
+        let rest = "{\"body\":null,$common,\"changed_files\":1}"
+        let r = pull_details(std.json.Cursor.new(std.bytes.of_str(rest)), true)?
+        read_files(mut r, std.json.Cursor.new(std.bytes.of_str("[{\"filename\":\"src/a\",\"additions\":8,\"deletions\":2}]")), "filename")?
+        assert r.body.is_empty() && r.count == d.count && r.lines == d.lines
+        assert r.files[0].path == d.files[0].path && r.files[0].lines == d.lines
+    } catch { std.json.Bad { .. } => assert false }
+}
+
+test "PR tabs read comments, commits and both kinds of status checks" {
+    let gh = "{\"title\":\"Title\",\"changedFiles\":0,\"additions\":0,\"deletions\":0,\"files\":[],\"author\":{\"login\":\"dev\"},\"headRefName\":\"topic\",\"baseRefName\":\"main\",\"comments\":[{\"body\":\"Looks good\",\"author\":{\"login\":\"reviewer\"}}],\"commits\":[{\"messageHeadline\":\"Fix\",\"oid\":\"123456789\"}],\"statusCheckRollup\":[{\"context\":\"ci\",\"state\":\"SUCCESS\"},{\"name\":\"lint\",\"conclusion\":\"\",\"status\":\"IN_PROGRESS\"}]}"
+    try {
+        let d = pull_details(std.json.Cursor.new(std.bytes.of_str(gh)), false)?
+        assert d.author == "dev" && d.head == "topic" && d.base == "main"
+        assert d.comments[0].title == "reviewer" && d.comments[0].detail == "Looks good"
+        assert d.has_commits && d.commits[0].detail == "1234567"
+        assert d.has_checks && d.checks[0].detail == "SUCCESS" && d.checks[1].detail == "IN_PROGRESS"
+    } catch { std.json.Bad { .. } => assert false }
+}
+
+test "PR files preserve unified patches and allow missing binary patches" {
+    let files = "[{\"filename\":\"text\",\"additions\":1,\"deletions\":1,\"patch\":\"@@ -1 +1 @@\\n-old\\n+new\"},{\"filename\":\"image.png\",\"additions\":0,\"deletions\":0}]"
+    let details = PullDetails { title: "Diff", body: "", lines: (1, 1), count: 2 }
+    try {
+        read_files(mut details, std.json.Cursor.new(std.bytes.of_str(files)), "filename")?
+        assert details.files[0].patch == "@@ -1 +1 @@\n-old\n+new"
+        assert details.files[1].patch.is_empty()
+    } catch { std.json.Bad { .. } => assert false }
+}

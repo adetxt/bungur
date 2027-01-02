@@ -187,6 +187,17 @@ pub fn App.took(mut a: App, move d: Done) needs { std.sys.Clock, std.sys.Fs, Mac
                 if a.shared.folders[i].status != was.status || a.shared.folders[i].failed != was.failed || !was.known { a.stale = true }
             }
         }
+        .PullInfo { url, result, quiet } => {
+            a.quiet_until = std.num.max(a.quiet_until, quiet)
+            for i in 0..a.lives.len() {
+                for t in 0..a.lives[i].win.tabs.items.len() {
+                    if a.lives[i].win.tabs.items[t].pull_dock is .Some(d) && d.result is .None && d.target.url == url {
+                        a.lives[i].win.tabs.items[t].pull_dock = .Some(PullDock { target: d.target.clone(), page: d.page, result: .Some(result.clone()) })
+                        if t == a.lives[i].win.tabs.selected { a.lives[i].dirty = true }
+                    }
+                }
+            }
+        }
         .Pull { root, branch, looked } => {
             a.quiet_until = looked.quiet_until
             for i in 0..a.lookups.len() {

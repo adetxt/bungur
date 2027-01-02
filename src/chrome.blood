@@ -128,7 +128,7 @@ fn draw_context(w: Win, l: Look, x: f32, room: f32, mut v: ui.View<Msg>) {
     let status: Option<GitStatus> = if found is .Some(f) { f.status } else { .None }
     let name = if status is .Some(s) { base_name(s.root) } else if w.focus_folder() is .Some(d) { base_name(d) } else { "Terminal" }
     let clip = v.style(ui.Style { clip_children: true })
-    v.row("context", at(x, 0.0)) { mut v =>
+    v.row("context", ui.Box { w: .Hug, h: pt(TITLE_H), pad: ui.Insets { left: x } }) { mut v =>
         v.row("text", ui.Box { w: .Hug, h: pt(TITLE_H), max_w: room, gap: 8.0, align: .Center, style: clip }) { mut v =>
             if status is .Some(s) && !s.owner.is_empty() {
                 if w.picture("owner:${s.owner}") is .Some(id) { v.image_styled("owner", ui.Size { w: 16.0, h: 16.0 }, id, v.style(ui.Style { radius: 3.0 })) } else { sym(mut v, "owner", "folder", 14.0, 11.0, 0u8, .Color { color: l.quiet }) }
@@ -137,7 +137,16 @@ fn draw_context(w: Win, l: Look, x: f32, room: f32, mut v: ui.View<Msg>) {
             let most = std.num.max((room * 0.45 / 6.4).to_u64(), 8)
             v.text("name", middle(name, most), words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
             if status is .Some(s) {
-                mark_image(w, l, s.mark(), 16.0, mut v)
+                if s.pull is .Found { number, state, url } {
+                    let skin = v.style(ui.Style { hover_bg: .Some(tint(l, 0.1)), radius: 5.0 })
+                    v.row("pull", ui.Box { w: .Hug, h: pt(24.0), gap: 4.0, align: .Center, style: skin, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+                        v.on_click(Msg.ShowPull { tab: w.tabs.items[w.tabs.selected].id, target: PullTarget { root: s.root.clone(), number, state, url: url.clone() } })
+                        v.describe_click_label("View pull request $number")
+                        let current = if w.tabs.items[w.tabs.selected].pull_dock is .Some(d) && d.target.url == url { d.state() } else { state }
+                        mark_image(w, l, current.mark(), 16.0, mut v)
+                        v.text("number", "#$number", words(mut v, l.ink, 12.0, ui.FACE_MEDIUM))
+                    }
+                } else { mark_image(w, l, s.mark(), 16.0, mut v) }
                 v.text("branch", "[${middle(s.name(), most)}]", words(mut v, l.quiet, 12.0, ui.FACE_REGULAR))
                 match s.lines {
                     .Some(n) => if n.0 > 0 || n.1 > 0 { draw_counts(l, n, 12.0, 6.0, mut v) }
@@ -516,7 +525,7 @@ fn draw_card(w: Win, l: Look, c: Card, mut v: ui.View<Msg>) {
                             .Found { number, state, url } => {
                                 let skin = v.style(ui.Style { hover_bg: .Some(tint(l, 0.1)), radius: 5.0 })
                                 v.row("pull", ui.Box { w: .Hug, h: pt(20.0), align: .Center, style: skin, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                                    v.on_click(Msg.OpenUrl(url))
+                                    v.on_click(Msg.ShowPull { tab: w.tabs.items[i].id, target: PullTarget { root: s.root.clone(), number, state, url: url.clone() } })
                                     v.describe_click_label("Open pull request $number")
                                     v.text("text", "PR #$number · ${state.label()}", plain)
                                 }

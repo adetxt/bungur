@@ -51,16 +51,14 @@ pub fn GitStatus.name(s: GitStatus) -> str {
     "Detached ${s.head[0..std.num.min(s.head.len(), 7)]}"
 }
 
+pub fn PullState.mark(state: PullState) -> Mark {
+    match state { .Open => .Open, .Draft => .Draft, .Merged => .Merged, .Conflict => .Conflict, .Closed => .Branch }
+}
+
 pub fn GitStatus.mark(s: GitStatus) -> Mark {
     if s.conflicts { return .Conflict }
     match s.pull {
-        .Found { state, .. } => match state {
-            .Open => .Open
-            .Draft => .Draft
-            .Merged => .Merged
-            .Conflict => .Conflict
-            .Closed => .Branch
-        }
+        .Found { state, .. } => state.mark()
         _ => .Branch
     }
 }

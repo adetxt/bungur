@@ -96,6 +96,10 @@ pub enum Msg {
     PickAt(u64)
     Collapse(u64)
     TabToWindow(u64)
+    ShowPull { tab: u64, target: PullTarget }
+    ClosePull
+    PullTab(PullPage)
+    TogglePatch(u64)
     OpenUrl(str)
     PlusMenu
     OpenHere
@@ -174,7 +178,24 @@ pub struct Drop { pub before: u64, pub group: u64 = 0, pub into: bool = false, p
 @derive(Copy, Eq, Show)
 pub struct Landing { pub drop: Drop, pub over: Rect, pub row: Option<Row> = .None }
 
+@derive(Copy, Eq, Show)
+pub enum PullPage { Conversation, Commits, Checks, Files }
+
+pub struct PullDock {
+    pub target: PullTarget
+    pub expanded: Option<u64> = .None
+    pub page: PullPage = .Conversation
+    pub result: Option<Result<PullDetails, str>> = .None
+}
+
+pub fn PullDock.state(d: PullDock) -> PullState {
+    if d.result is .Some(.Ok(info)) && info.state is .Some(state) { return state }
+    d.target.state
+}
+
 pub struct Win {
+    /// Zero keeps the automatic width until the first drag.
+    pub pull_w: f32 = 0.0
     pub id: u64
     pub tabs: Tabs = Tabs {}
     pub panes: Vec<Pane> = []
@@ -252,11 +273,20 @@ pub fn Win.tabs_on_top(w: Win) -> bool { w.title_tabs && w.has_tabbar() && !w.qu
 /// The height of the title bar, 0 when there is none.
 pub fn Win.top(w: Win) -> f32 { if w.quick || w.bare { 0.0 } else { TITLE_H } }
 
+/// Reserve space before laying out splits so PTYs and pointer targets agree.
+pub fn Win.pull_width(w: Win) -> f32 {
+    if w.tabs.items.is_empty() || w.tabs.items[w.tabs.selected].pull_dock is .None { return 0.0 }
+    let room = w.w - w.side()
+    let preferred = if w.pull_w > 0.0 { w.pull_w } else { std.num.clamp(room * 0.43, 380.0, 490.0) }
+    let limit = std.num.min(room - 120.0, std.num.max(380.0, room - 240.0))
+    std.num.max(0.0, std.num.min(std.num.max(360.0, preferred), limit))
+}
+
 /// The rectangle that the selected tab's panes share.
 pub fn Win.content(w: Win) -> Rect {
     let x = w.side()
     let top = w.top() + (if w.has_tabbar() && !w.tabs_on_top() { TABBAR_H } else { 0.0 })
-    Rect { x, y: top, w: std.num.max(w.w - x, 1.0), h: std.num.max(w.h - top, 1.0) }
+    Rect { x, y: top, w: std.num.max(w.w - x - w.pull_width(), 1.0), h: std.num.max(w.h - top, 1.0) }
 }
 
 /// Where pane `id` is drawn, when it is shown.

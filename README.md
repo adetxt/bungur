@@ -30,7 +30,7 @@ Written in [Blood](https://github.com/anomalyco/blood). The Mac app is 6.4 MB.
 - Splits that you can resize, zoom and even out with keys.
 - Files that you drop on a terminal, such as images for Claude Code, arrive there as paths.
 - A panel that creates, opens and removes git worktrees, and never force-removes one.
-- The branch, its changed lines and its pull request in the title bar.
+- The branch, its changed lines and its pull request in the title bar. Click the PR number to dock a sidebar on the right for that tab. Switching back restores its PR view and expanded file. Drag the sidebar’s left edge to resize it. Bungur remembers the width and keeps the terminal active. Review the description, line counts and up to 100 changed files. With GitHub CLI, you can also read comments, commits and checks. In Files changed, click a file to preview up to 200 lines of its patch. Open the full diff on GitHub for larger changes or unavailable previews.
 - What is left of your Claude and Codex subscriptions, read with the logins those tools already keep. You can turn it off.
 - 821 themes, a settings page, and a command palette with every action.
 - Your Ghostty settings file is read as it is.

@@ -328,6 +328,39 @@ pub fn App.apply(mut a: App, mut conns: Conns, li: u64, move msg: Msg) needs { D
 /// The messages about links, the open-with button, quota and updates.
 fn App.apply_shared(mut a: App, li: u64, move msg: Msg) needs { Desk } {
     match move msg {
+        .ShowPull { tab, target } => {
+            let .Some(t) = a.lives[li].win.tabs.index_of(tab) else { return }
+            if t != a.lives[li].win.tabs.selected {
+                a.lives[li].win.tabs.select(t)
+                a.refocus(li)
+            }
+            a.todo.push(Job.PullInfo { target: target.clone(), quiet: a.quiet_until })
+            let page = if a.lives[li].win.tabs.items[t].pull_dock is .Some(d) && d.target.url == target.url { d.page } else { PullPage.Conversation }
+            a.unhover(li)
+            a.lives[li].win.tabs.items[t].pull_dock = .Some(PullDock { target, page })
+        }
+        .ClosePull => {
+            let t = a.lives[li].win.tabs.selected
+            if t < a.lives[li].win.tabs.items.len() { a.lives[li].win.tabs.items[t].pull_dock = .None }
+        }
+        .TogglePatch(index) => {
+            let t = a.lives[li].win.tabs.selected
+            if t >= a.lives[li].win.tabs.items.len() { return }
+            if move std.mem.take(mut a.lives[li].win.tabs.items[t].pull_dock) is .Some(d) {
+                let dock = move d
+                dock.expanded = if dock.expanded == .Some(index) { .None } else { .Some(index) }
+                a.lives[li].win.tabs.items[t].pull_dock = .Some(move dock)
+            }
+        }
+        .PullTab(page) => {
+            let t = a.lives[li].win.tabs.selected
+            if t >= a.lives[li].win.tabs.items.len() { return }
+            if move std.mem.take(mut a.lives[li].win.tabs.items[t].pull_dock) is .Some(d) {
+                let dock = move d
+                dock.page = page
+                a.lives[li].win.tabs.items[t].pull_dock = .Some(move dock)
+            }
+        }
         .OpenUrl(url) => if !open_url(url) { a.tell(li, "The link did not open", url) }
         .PlusMenu => {
             let items: Vec<Entry> = [

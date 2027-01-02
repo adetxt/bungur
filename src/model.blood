@@ -30,6 +30,7 @@ pub fn tab_color(name: str) -> TabColor {
 }
 
 pub struct Tab {
+    pub pull_dock: Option<PullDock> = .None
     pub id: u64
     pub splits: Splits
     /// The pane that takes the keys, and that the tab's title and folder come from.

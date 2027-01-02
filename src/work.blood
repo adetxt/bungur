@@ -3,6 +3,7 @@
 namespace bungur
 
 pub enum Job {
+    PullInfo { target: PullTarget, quiet: i64 }
     Status { folder: str }
     Pull { root: str, branch: str, quiet_until: i64 }
     Picture { owner: str }
@@ -21,6 +22,7 @@ pub enum Job {
 }
 
 pub enum Done {
+    PullInfo { url: str, result: Result<PullDetails, str>, quiet: i64 }
     /// A request from the control socket.
     Asked { line: str }
     Status { folder: str, found: Result<Option<GitStatus>, str> }
@@ -53,6 +55,11 @@ pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, around: A
 fn perform(job: Job, done: std.sync.Channel<Done>, around: Around) -> Done needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Waker, Linux } {
     match job {
         .Status { folder } => .Status { folder: folder.clone(), found: read_status(folder) }
+        .PullInfo { target, quiet } => {
+            let until = quiet
+            let result = read_pull(target, around, mut until)
+            .PullInfo { url: target.url.clone(), result, quiet: until }
+        }
         .Pull { root, branch, quiet_until } => .Pull { root: root.clone(), branch: branch.clone(), looked: look_up_pull(root, branch, quiet_until, around) }
         .Picture { owner } => .Picture { owner: owner.clone(), data: owner_picture(owner) }
         .Quota { provider, home, allowed } => .Quota { provider, found: read_quota(provider, home, allowed, around) }
