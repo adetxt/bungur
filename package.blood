@@ -1,7 +1,7 @@
 /// Bungur: a native terminal with a tab sidebar, tab groups and worktrees (`bungur.main`).
 Package {
     name: "bungur"
-    version: "0.2.0"
+    version: "0.2.1"
     src: "src"
     entry: "bungur.main"
     deps: [

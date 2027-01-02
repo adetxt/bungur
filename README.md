@@ -21,7 +21,7 @@ Written in [Blood](https://github.com/anomalyco/blood). The Mac app is 6.4 MB.
 </div>
 
 > [!NOTE]
-> Bungur is young: version 0.2.0, written in a language that is itself pre-alpha. The Linux version has been tested in
+> Bungur is young: version 0.2.1, written in a language that is itself pre-alpha. The Linux version has been tested in
 > containers, not yet on a daily desktop.
 
 ## Features
