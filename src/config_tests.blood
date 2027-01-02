@@ -185,6 +185,11 @@ test "command palette lines name actions that exist" {
     for x in default_commands() { assert parse_action(x.action) is .Some(_) }
 }
 
+test "an unknown action name is refused" {
+    assert parse_action("no_such_action") is .None
+    assert parse_action("new_tab") is .Some(_)
+}
+
 test "options Angelly reads are read the same way" {
     let c = Config {}
     c.apply("macos-titlebar-style = tabs\nclipboard-read = deny\nquick-terminal-position = left\nquick-terminal-size = 40%\nright-click-action = paste\nquit-after-last-window-closed = true\nmacos-auto-secure-input = false\n")
