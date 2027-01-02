@@ -168,6 +168,8 @@ fn default_argv() -> Vec<str> needs { std.sys.Env } { [std.sys.Env.var("SHELL") 
 pub fn launch(p: Paths, c: Config, argv: [str], env: [(str, str)]) -> Launch needs { std.sys.Env, std.sys.Fs } {
     let out = Launch { program: argv[0].clone(), args: argv[1..argv.len()].to_vec(), env: [("COLORTERM", "truecolor"), ("TERM_PROGRAM", "bungur"), ("TERM_PROGRAM_VERSION", VERSION)], unset: ["COLUMNS", "LINES", "VTE_VERSION"] }
     if std.sys.Env.var("LANG") is .None { out.env.push(("LANG", if on_mac() { "en_US.UTF-8" } else { "C.UTF-8" })) }
+    // Claude Code asks whether images work, but believes the answer only from terminals it knows by name.
+    out.env.push(("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "1"))
     if !c.term.is_empty() { out.env.push(("TERM", c.term.clone())) }
     let dir = "${p.data}/shell"
     out.env.push(("BUNGUR_SHELL_DIR", dir.clone()))
