@@ -76,6 +76,8 @@ if [ $appimage = 1 ]; then
     dir=$out/Bungur.AppDir
     rm -rf "$dir"
     cp -R "$root" "$dir"
+    # appimagetool looks for the older .appdata.xml name.
+    cp "$dir/usr/share/metainfo/$id.metainfo.xml" "$dir/usr/share/metainfo/$id.appdata.xml"
     ln -s "usr/share/applications/$id.desktop" "$dir/$id.desktop"
     ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$dir/$id.png"
     ln -s usr/bin/bungur "$dir/AppRun"
