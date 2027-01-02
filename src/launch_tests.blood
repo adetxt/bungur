@@ -47,3 +47,14 @@ test "shells are known by name" {
     assert shell_of("sh") == Shell.None
     assert shell_named("maybe") is .None
 }
+
+test "Claude Code is told that images work, unless the settings say otherwise" {
+    provide { std.sys.Host } {
+        let name = "CLAUDE_CODE_FORCE_TERMINAL_IMAGES"
+        let p = Paths { home: "/nowhere", data: "/nowhere", themes: "" }
+        let l = launch(p, Config {}, ["/bin/cat"], [(name.clone(), "0")])
+        let values: Vec<str> = []
+        for e in l.env { if e.0 == name { values.push(e.1.clone()) } }
+        assert values == ["1", "0"]
+    }
+}
