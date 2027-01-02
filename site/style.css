@@ -88,7 +88,9 @@ figcaption { max-width: 72ch; margin-top: 14px; color: var(--dim) }
 .bar i { display: block; height: 100%; min-width: 4px; background: repeating-linear-gradient(-45deg, var(--far) 0 3px, transparent 3px 8px); border: 1px solid var(--near) }
 .ours .bar i { background: var(--red); border-color: var(--red) }
 .ours { font-weight: 600 }
-.w-mac-apple { width: 43.9% } .w-mac-intel { width: 49.3% } .w-appimage-x86_64 { width: 100% } .w-appimage-aarch64 { width: 89.4% } .w-deb-amd64 { width: 99.97% } .w-deb-arm64 { width: 89.4% }
+.w-mac-apple { width: 63.0% } .w-mp3 { width: 54.4% } .w-floppy { width: 69.7% } .w-cd { width: 100% } .w-video { width: 100% }
+.bar.cutoff i { clip-path: polygon(0 0, calc(100% - 62px) 0, calc(100% - 74px) 100%, 0 100%, 0 0, calc(100% - 48px) 0, calc(100% - 22px) 0, calc(100% - 34px) 100%, calc(100% - 60px) 100%, calc(100% - 48px) 0, calc(100% - 8px) 0, 100% 0, 100% 100%, calc(100% - 20px) 100%, calc(100% - 8px) 0); }
+.size-intro { margin-top: 12px }
 .note { max-width: 78ch; color: var(--dim); font-size: 14px }
 
 .config { display: grid; gap: 28px; margin-top: 80px; align-items: center }
@@ -129,7 +131,7 @@ footer a { color: var(--ink) }
   .road { --pt: 12px }
   h1 { font-size: 44px; line-height: 55px }
   .downloads ul, .build { grid-template-columns: 1fr 1fr }
-  .bars > div { grid-template-columns: 240px 1fr 76px }
+  .bars > div { grid-template-columns: 250px 1fr 88px }
   .bar { grid-column: auto; grid-row: auto }
   .bars [role="cell"] { text-align: right }
 }
