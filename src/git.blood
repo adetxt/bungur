@@ -2,7 +2,7 @@
 namespace bungur
 
 @derive(Eq, Show)
-pub struct Worktree { pub path: str = "", pub branch: str = "", pub main: bool = false, pub bare: bool = false, pub locked: bool = false, pub missing: bool = false }
+pub struct Worktree { pub path: str = "", pub branch: str = "", pub main: bool = false, pub bare: bool = false, pub locked: bool = false, pub missing: bool = false, pub dirty: bool = false, pub ignored: bool = false, pub checked: bool = false }
 
 /// Reads `git worktree list --porcelain -z`. The first one is the main checkout.
 pub fn parse_worktrees(text: str) -> Vec<Worktree> {
@@ -20,6 +20,18 @@ pub fn parse_worktrees(text: str) -> Vec<Worktree> {
         if field == "prunable" || field.starts_with("prunable ") { out[last].missing = true }
     }
     out
+}
+
+/// Whether `path` has uncommitted or untracked changes, and whether it has ignored files.
+pub fn tree_state(path: str) -> (bool, bool) needs { std.sys.Process } {
+    let text = match git(path, ["status", "--porcelain", "--ignored=traditional", "--untracked-files=normal"]) { .Ok(t) => t, .Err(_) => return (false, false) }
+    let dirty = false
+    let ignored = false
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        if line.starts_with("!! ") { ignored = true } else { dirty = true }
+    }
+    (dirty, ignored)
 }
 
 /// Runs git in `folder`; a failure is git's own message.

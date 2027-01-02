@@ -150,7 +150,6 @@ pub enum Modal {
     Settings(Page)
     /// A program wants the clipboard, or a paste looks risky.
     Clip { pub kind: ClipKind, pub pane: u64, pub text: str, pub reply: str }
-    Tree(Tree)
     Trees(Trees)
 }
 

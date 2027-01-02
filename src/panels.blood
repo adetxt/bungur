@@ -168,54 +168,126 @@ fn labelled(l: Look, name: str, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| ->
     }
 }
 
-/// A short list of names to choose from, inside a panel.
-fn name_list(l: Look, names: [str], now: str, mut v: ui.View<Msg>, pick: |str| -> Msg) {
-    v.scroll("list", ui.Box { w: .Fill, h: pt(std.num.min(names.len().to_f32() * 24.0, 168.0)) }) { mut v =>
-        for i in 0..names.len() {
-            let name = names[i].clone()
-            let skin = v.style(ui.Style { bg: if name == now { .Some(l.chosen) } else { .None }, hover_bg: .Some(l.chosen), radius: 5.0 })
-            v.row_at("name", i, ui.Box { w: .Fill, h: pt(24.0), align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-                v.on_click(pick(name))
-                v.text_box("text", if name.is_empty() { "All repositories" } else { middle(name, 70) }, .Fill, pt(16.0), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
-            }
-        }
+fn worktree_notes(x: Worktree, open: bool) -> str {
+    let out: Vec<str> = []
+    if x.main { out.push("Main checkout") }
+    if x.locked { out.push("Locked") }
+    if x.missing { out.push("Missing directory") }
+    if x.dirty { out.push("Uncommitted changes") }
+    if x.ignored { out.push("Ignored files") }
+    if x.checked && !x.dirty && !x.ignored && !x.main && !x.missing { out.push("Clean") }
+    if open { out.push("Open in tab") }
+    std.text.join(out, " · ")
+}
+
+fn worktree_blocked(x: Worktree, open: bool) -> str {
+    if x.main { return "Main checkout" }
+    if x.bare { return "Bare repository" }
+    if x.locked { return "Locked" }
+    if x.missing { return "Missing directory" }
+    if open { return "Open in tab" }
+    if x.dirty { return "Uncommitted changes" }
+    if x.ignored { return "Ignored files" }
+    ""
+}
+
+fn repo_row(l: Look, key: str, i: u64, label: str, chosen: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let skin = v.style(ui.Style { bg: if chosen { .Some(l.chosen) } else { .None }, hover_bg: .Some(l.chosen), radius: 5.0 })
+    v.row_at(key, i, ui.Box { w: .Fill, h: pt(24.0), align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.text_box("text", middle(label, 70), .Fill, pt(16.0), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
     }
 }
 
-fn draw_tree(w: Win, l: Look, t: Tree, mut v: ui.View<Msg>) {
-    let width: f32 = 340.0
-    v.stack("place", at(std.num.max(std.num.min(t.x, w.w - width - 8.0), 8.0), t.y)) { mut v =>
-        v.col("tree", ui.Box { w: pt(width), h: .Hug, gap: 12.0, style: panel(mut v, l), pad: ui.Insets.all(16.0) }) { mut v =>
-            hold(mut v)
-            heading(l, "title", "New Worktree", mut v)
-            if t.repo is .Some(r) {
-                if t.fresh {
-                    labelled(l, "Branch name", mut v) { mut v => draw_line(l, t.branch, "feature/my-change", !t.naming, Msg.TreeForm(.Branch), mut v) }
-                } else {
-                    let free = r.free()
-                    labelled(l, "Branch", mut v) { mut v =>
-                        if free.is_empty() { v.text("none", "Every local branch is already checked out.", prose(mut v, l.quiet, 12.0)) } else {
-                            choice_face(l, "face", t.existing, Msg.TreeForm(.List), mut v)
-                            if t.listing { name_list(l, free, t.existing, mut v, { n => Msg.TreeForm(.Take(n.clone())) }) }
+fn draw_repo_menu(l: Look, t: Trees, mut v: ui.View<Msg>) {
+    let n = t.repos.len() + 2
+    v.scroll("repos_menu", ui.Box { w: .Fill, h: pt(std.num.min(n.to_f32() * 24.0, 168.0)) }) { mut v =>
+        repo_row(l, "repo_choice", 0, "All repositories", t.only.is_empty(), Msg.TreeList(.Only("")), mut v)
+        for i in 0..t.repos.len() {
+            let root = t.repos[i].root.clone()
+            repo_row(l, "repo_choice", i + 1, base_name(root), t.only == root, Msg.TreeList(.Only(root.clone())), mut v)
+        }
+        repo_row(l, "repo_choice", t.repos.len() + 1, "Choose another repository…", false, Msg.TreeList(.Choose), mut v)
+    }
+}
+
+fn draw_pick_repo(l: Look, t: Trees, mut v: ui.View<Msg>) {
+    let n = t.repos.len() + 1
+    v.scroll("pick_repo", ui.Box { w: .Fill, h: pt(std.num.min(n.to_f32() * 24.0, 144.0)) }) { mut v =>
+        for i in 0..t.repos.len() {
+            let root = t.repos[i].root.clone()
+            let sel = if t.tree.repo is .Some(r) { r.root == root } else { false }
+            repo_row(l, "pick_choice", i, base_name(root), sel, Msg.TreeList(.PickRepo(root.clone())), mut v)
+        }
+        repo_row(l, "pick_choice", t.repos.len(), "Choose another repository…", false, Msg.TreeList(.Choose), mut v)
+    }
+}
+
+fn draw_create(l: Look, t: Trees, mut v: ui.View<Msg>) {
+    let c = t.tree
+    v.col("create", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        labelled(l, "Repository", mut v) { mut v =>
+            v.row("repo_line", ui.Box { w: .Fill, h: pt(22.0), gap: 10.0, align: .Center }) { mut v =>
+                let name = if c.repo is .Some(r) { base_name(r.root) } else if c.busy { "Loading…" } else { "Choose a repository…" }
+                choice_face(l, "face", name, Msg.TreeList(.List), mut v)
+                if c.repo is .Some(r) { v.text("path", middle(r.root, 64), words(mut v, l.quiet, 11.0, ui.FACE_REGULAR)) }
+            }
+        }
+        if t.listing { draw_pick_repo(l, t, mut v) }
+        if c.busy && !c.making {
+            v.row("loading", ui.Box { w: .Fill, h: pt(18.0), gap: 8.0, align: .Center }) { mut v =>
+                spinner("spin", 14.0, l.ink, mut v)
+                v.text("text", "Reading repository…", words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
+            }
+        } else if c.repo is .Some(r) {
+            labelled(l, "Branch", mut v) { mut v =>
+                v.row("seg", ui.Box { w: .Hug, h: pt(26.0), gap: 4.0, align: .Center }) { mut v =>
+                    seg_choice(l, "new", "New branch", c.fresh, !c.making, Msg.TreeForm(.NewBranch), mut v)
+                    seg_choice(l, "old", "Existing branch", !c.fresh, !c.making, Msg.TreeForm(.OldBranch), mut v)
+                }
+            }
+            if c.fresh {
+                labelled(l, "Branch name", mut v) { mut v => draw_line(l, c.branch, "feature/my-change", !c.naming, Msg.TreeForm(.Branch), mut v) }
+            } else {
+                let free = r.free()
+                if free.is_empty() { v.text("none", "Every local branch is already checked out.", prose(mut v, l.quiet, 12.0)) } else {
+                    labelled(l, "Choose a branch", mut v) { mut v => draw_line(l, c.search, "type to filter branches", !c.naming, Msg.TreeForm(.Branch), mut v) }
+                    let offers = c.offers()
+                    if offers.is_empty() { v.text("nomatch", "No local branch matches that filter.", prose(mut v, l.quiet, 12.0)) } else {
+                        let shown = std.num.min(offers.len().to_f32() * 24.0, 120.0)
+                        v.scroll("branches", ui.Box { w: .Fill, h: pt(shown) }) { mut v =>
+                            for i in 0..offers.len() {
+                                let label = offers[i].clone()
+                                let skin = v.style(ui.Style { bg: if label == c.existing { .Some(l.chosen) } else { .None }, hover_bg: .Some(l.chosen), radius: 5.0 })
+                                v.row_at("branch", i, ui.Box { w: .Fill, h: pt(24.0), align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                    v.on_click(Msg.TreeForm(.Take(label.clone())))
+                                    v.describe_click_label(label)
+                                    v.text_box("text", middle(label, 70), .Fill, pt(16.0), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+                                }
+                            }
                         }
                     }
                 }
-                link(l, "swap", if t.fresh { "Use an existing branch…" } else { "Create a new branch instead" }, Msg.TreeForm(.Swap), mut v)
-                v.text("target", middle(t.target(), 52), words(mut v, l.quiet, 10.0, ui.FACE_REGULAR))
-                v.row("options", ui.Box { w: .Hug, h: pt(16.0), gap: 4.0, align: .Center }) { mut v =>
-                    v.on_click(Msg.TreeForm(.Options))
-                    sym(mut v, "arrow", if t.options { "chevron.down" } else { "chevron.right" }, 10.0, 8.0, 2u8, .Color { color: l.quiet })
-                    v.text("text", "Options", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
-                }
-                if t.options { labelled(l, "Folder name", mut v) { mut v => draw_line(l, t.name, "", t.naming, Msg.TreeForm(.Name), mut v) } }
-            } else if !t.busy { v.text("outside", "Open a terminal in a Git repository to create a worktree.", prose(mut v, l.quiet, 12.0)) }
-            if !t.problem.is_empty() { v.text("problem", t.problem, prose(mut v, l.red, 10.0)) }
-            v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
-                if t.busy { spinner("spin", 14.0, l.ink, mut v) }
-                v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
-                push_button(l, "Cancel", .Plain, !t.busy || t.repo is .None, Msg.CloseModal, mut v)
-                push_button(l, "Create and Open", .Strong, t.ready(), Msg.TreeForm(.Create), mut v)
             }
+            let derived = c.folder_name()
+            labelled(l, "Folder name", mut v) { mut v => draw_line(l, c.name, if derived.is_empty() { "folder-name" } else { derived }, c.naming, Msg.TreeForm(.Name), mut v) }
+            let chosen = c.chosen()
+            if !chosen.is_empty() {
+                let summary = if c.fresh { "Creates new branch $chosen in ${middle(c.target(), 72)}" } else { "Checks out $chosen in ${middle(c.target(), 72)}" }
+                v.text("target", summary, words(mut v, l.ink, 11.0, ui.FACE_REGULAR))
+            }
+        } else if !c.busy {
+            v.text("how", "Choose a repository above to create a worktree.", prose(mut v, l.quiet, 12.0))
+        }
+        if !c.problem.is_empty() { v.text("problem", c.problem, prose(mut v, l.red, 11.0)) }
+        v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
+            if c.making {
+                spinner("spin", 14.0, l.ink, mut v)
+                v.text("text", "Creating worktree…", words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
+            }
+            v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
+            push_button(l, "Cancel", .Plain, !c.making, Msg.TreeList(.Back), mut v)
+            push_button(l, "Create and Open", .Strong, c.ready(), Msg.TreeForm(.Create), mut v)
         }
     }
 }
@@ -226,71 +298,79 @@ fn draw_trees(w: Win, l: Look, t: Trees, mut v: ui.View<Msg>) {
         v.col("trees", ui.Box { w: pt(width), h: .Hug, gap: 16.0, style: panel(mut v, l), pad: ui.Insets.all(20.0) }) { mut v =>
             hold(mut v)
             v.row("top", ui.Box { w: .Fill, h: pt(22.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.text("title", "Manage Worktrees", words(mut v, l.ink, 17.0, ui.FACE_REGULAR))
-                push_button(l, "Refresh", .Plain, !t.busy, Msg.TreeList(.Refresh), mut v)
-            }
-            v.row("repository", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
-                v.text("label", "Repository", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
-                choice_face(l, "face", if t.only.is_empty() { "All repositories" } else { t.only }, Msg.TreeList(.List), mut v)
-                push_button(l, "Choose Repository…", .Plain, !t.busy, Msg.TreeList(.Choose), mut v)
-            }
-            if t.listing {
-                let names: Vec<str> = [""]
-                for r in t.repos { names.push(r.root.clone()) }
-                name_list(l, names, t.only, mut v, { n => Msg.TreeList(.Only(n.clone())) })
-            }
-            if t.repos.is_empty() {
-                v.col("none", ui.Box { w: .Fill, h: pt(120.0), align: .Center, justify: .Center }) { mut v => v.text("text", if t.busy { "" } else { "No repositories found in open terminals or the worktree folder. Choose a repository to manage its worktrees." }, prose(mut v, l.ink, 13.0)) }
-            } else {
-                v.scroll("repos", ui.Box { w: .Fill, h: pt(std.num.min(260.0, std.num.max(w.h - 260.0, 80.0))), gap: 16.0 }) { mut v =>
-                    for i in 0..t.repos.len() { if t.only.is_empty() || t.only == t.repos[i].root { draw_repo(l, t, i, mut v) } }
-                }
-            }
-            if !t.problem.is_empty() { v.text("problem", t.problem, prose(mut v, l.red, 13.0)) }
-            if t.removing is .Some((_, path)) {
-                v.col("ask", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(l.chosen), radius: 8.0 }) }) { mut v =>
-                    heading(l, "title", "Remove Worktree?", mut v)
-                    v.text("detail", "Remove $path? Its branch will be kept. Removal is refused if it contains uncommitted, untracked, or ignored files.", prose(mut v, l.ink, 11.0))
-                    v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center, justify: .End }) { mut v =>
-                        push_button(l, "Cancel", .Plain, true, Msg.TreeList(.Keep), mut v)
-                        push_button(l, "Remove Worktree", .Strong, true, Msg.TreeList(.Remove), mut v)
+                v.text("title", if t.creating { "New Worktree" } else { "Manage Worktrees" }, words(mut v, l.ink, 17.0, ui.FACE_REGULAR))
+                if t.creating {
+                    push_button(l, "Back to Worktrees", .Plain, !t.tree.making, Msg.TreeList(.Back), mut v)
+                } else {
+                    v.row("acts", ui.Box { w: .Hug, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
+                        push_button(l, "Refresh", .Plain, !t.busy, Msg.TreeList(.Refresh), mut v)
+                        push_button(l, "New Worktree", .Strong, !t.busy, Msg.TreeList(.New), mut v)
                     }
                 }
             }
-            v.row("end", ui.Box { w: .Fill, h: pt(22.0), gap: 6.0, align: .Center }) { mut v =>
-                if t.busy {
-                    spinner("spin", 12.0, l.ink, mut v)
-                    v.text("text", "Running Git…", words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
+            if t.creating {
+                draw_create(l, t, mut v)
+                if !t.problem.is_empty() { v.text("problem", t.problem, prose(mut v, l.red, 13.0)) }
+            } else {
+                v.row("repository", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.text("label", "Repository", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+                    choice_face(l, "face", if t.only.is_empty() { "All repositories" } else { base_name(t.only) }, Msg.TreeList(.List), mut v)
                 }
-                v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
-                push_button(l, "Done", .Strong, !t.busy, Msg.TreeList(.Done), mut v)
+                if t.listing { draw_repo_menu(l, t, mut v) }
+                if t.repos.is_empty() {
+                    v.col("none", ui.Box { w: .Fill, h: pt(120.0), align: .Center, justify: .Center }) { mut v => v.text("text", if t.busy { "" } else { "No repositories found in open terminals or the worktree folder. Open the Repository menu to choose another one." }, prose(mut v, l.ink, 13.0)) }
+                } else {
+                    v.scroll("repos", ui.Box { w: .Fill, h: pt(std.num.min(340.0, std.num.max(w.h - 280.0, 120.0))), gap: 16.0 }) { mut v =>
+                        for i in 0..t.repos.len() { if t.only.is_empty() || t.only == t.repos[i].root { draw_repo(w, l, t, i, mut v) } }
+                    }
+                }
+                if !t.problem.is_empty() { v.text("problem", t.problem, prose(mut v, l.red, 13.0)) }
+                if t.removing is .Some((_, path)) {
+                    v.col("ask", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(l.chosen), radius: 8.0 }) }) { mut v =>
+                        heading(l, "title", "Remove Worktree?", mut v)
+                        v.text("detail", "Remove $path? Its branch is kept. If files changed since the list was refreshed, removal is refused.", prose(mut v, l.ink, 11.0))
+                        v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                            push_button(l, "Cancel", .Plain, true, Msg.TreeList(.Keep), mut v)
+                            push_button(l, "Remove Worktree", .Strong, true, Msg.TreeList(.Remove), mut v)
+                        }
+                    }
+                }
+                v.row("end", ui.Box { w: .Fill, h: pt(22.0), gap: 6.0, align: .Center }) { mut v =>
+                    if t.busy {
+                        spinner("spin", 12.0, l.ink, mut v)
+                        v.text("text", "Running Git…", words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
+                    }
+                    v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
+                    push_button(l, "Done", .Strong, !t.busy, Msg.TreeList(.Done), mut v)
+                }
             }
         }
     }
 }
 
-fn draw_repo(l: Look, t: Trees, i: u64, mut v: ui.View<Msg>) {
+fn draw_repo(w: Win, l: Look, t: Trees, i: u64, mut v: ui.View<Msg>) {
     v.col_at("repo", i, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
         let gone = false
         for x in t.repos[i].trees { if x.missing { gone = true } }
         v.row("head", ui.Box { w: .Fill, h: pt(19.0), align: .Center, justify: .SpaceBetween, pad: ui.Insets { right: 12.0 } }) { mut v =>
             heading(l, "name", base_name(t.repos[i].root), mut v)
-            if gone { push_button(l, "Prune Missing", .Small, !t.busy, Msg.TreeList(.Prune(t.repos[i].root.clone())), mut v) }
+            if gone { push_button(l, "Forget Missing", .Small, !t.busy, Msg.TreeList(.Prune(t.repos[i].root.clone())), mut v) }
         }
         v.text("path", t.repos[i].root, words(mut v, l.quiet, 12.0, ui.FACE_REGULAR))
         for k in 0..t.repos[i].trees.len() {
             let x = t.repos[i].trees[k].clone()
+            let open = false
+            for p in w.panes { if !p.cwd.is_empty() && inside(p.cwd, x.path) { open = true } }
             v.row_at("tree", k, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { top: 10.0, right: 12.0, bottom: 10.0 } }) { mut v =>
                 v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
                     v.text("title", if !x.branch.is_empty() { x.branch } else if x.bare { "Bare repository" } else { "Detached HEAD" }, words(mut v, l.ink, 13.0, ui.FACE_MEDIUM))
                     v.text("path", middle(x.path, 80), words(mut v, l.quiet, 10.0, ui.FACE_REGULAR))
-                    let note = words(mut v, l.ink, 10.0, ui.FACE_REGULAR)
-                    if x.main { v.text("main", "Main checkout", note) }
-                    if x.locked { v.text("locked", "Locked", note) }
-                    if x.missing { v.text("missing", "Missing directory", note) }
+                    let notes = worktree_notes(x, open)
+                    if !notes.is_empty() { v.text("notes", notes, words(mut v, l.ink, 10.0, ui.FACE_REGULAR)) }
                 }
                 push_button(l, "Open Tab", .Plain, !x.bare && !x.missing && !t.busy, Msg.TreeList(.Open(x.path.clone())), mut v)
-                push_button(l, "Remove…", .Danger, !x.main && !x.bare && !x.locked && !t.busy, Msg.TreeList(.AskRemove { repo: t.repos[i].root.clone(), path: x.path.clone() }), mut v)
+                let blocked = worktree_blocked(x, open)
+                push_button(l, "Remove…", .Danger, blocked.is_empty() && !t.busy, Msg.TreeList(.AskRemove { repo: t.repos[i].root.clone(), path: x.path.clone() }), mut v)
             }
             v.row_at("rule", k, ui.Box { w: .Fill, h: pt(1.0) }) { mut v => v.rect("ink", ui.Box { w: .Fill, h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) }
         }
