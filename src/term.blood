@@ -282,10 +282,56 @@ pub fn risky(text: str, bracketed: bool) -> bool { text.contains("\u{1b}[201~") 
 pub fn App.paste_text(mut a: App, li: u64, text: str) needs { std.sys.Clock } {
     let .Some(p) = a.front(li) else { return }
     if a.seeking(li) { a.seek_text(li, text); return }
+    a.paste_into(li, p, text)
+}
+
+fn App.paste_into(mut a: App, li: u64, p: u64, text: str) needs { std.sys.Clock } {
     if text.is_empty() || a.lives[li].win.panes[p].readonly { return }
     if a.cfg.paste_protection && risky(text, a.lives[li].win.panes[p].state.term.modes().bracketed_paste) {
         a.ask_clip(li, .Paste, a.lives[li].win.panes[p].id, text, "")
     } else { a.send_paste(li, p, text) }
+}
+
+/// Pastes the paths of files dropped at `x`, `y` into the terminal there, or else into the one with the keys.
+/// `w` and `h` are the window's size in the units of `x` and `y`, 0 when those are points.
+pub fn App.drop_files(mut a: App, win: u64, x: f32, y: f32, w: f32, h: f32, paths: [str]) needs { ui.WindowHost, Mac, std.sys.Clock } {
+    for li in 0..a.lives.len() {
+        if a.lives[li].win.id != win || a.lives[li].closed { continue }
+        // A question or panel over the terminals has to go first.
+        if !(a.lives[li].win.modal is .None) { return }
+        let px = if w > 0.0 { x * a.lives[li].win.w / w } else { x }
+        let py = if h > 0.0 { y * a.lives[li].win.h / h } else { y }
+        let panes: Vec<Placed> = []
+        let lines: Vec<Divider> = []
+        a.lives[li].win.layout(mut panes, mut lines)
+        for at in panes { if at.rect.contains(px, py) { a.focus_pane(li, at.pane) } }
+        let .Some(p) = a.front(li) else { return }
+        a.paste_into(li, p, dropped_text(paths))
+        if on_mac() && !a.headless { a.bring_forward(li) }
+        return
+    }
+}
+
+/// The paths as words for a shell, with a space between them.
+pub fn dropped_text(paths: [str]) -> str {
+    let out: Vec<str> = []
+    for p in paths { out.push(shell_escaped(p)) }
+    std.text.join(out, " ")
+}
+
+/// Puts a backslash before what a shell would not take as it is, the form in which other terminals drop paths and
+/// programs expect them. A backslash can't keep a line break, so paths with control characters are quoted.
+pub fn shell_escaped(path: str) -> str {
+    let out = ""
+    for c in path.chars() {
+        let u: u32 = c
+        if u < 32u32 || u == 127u32 { return shell_quoted(path) }
+        let one = ""
+        std.text.push_char(mut one, c)
+        if " !\"#$$&'()*;<>?[\\]^`{|}~".contains(one) { out.push("\\") }
+        out.push(one)
+    }
+    out
 }
 
 fn App.ask_clip(mut a: App, li: u64, kind: ClipKind, pane: u64, text: str, reply: str) {

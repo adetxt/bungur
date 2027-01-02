@@ -1,6 +1,7 @@
 #import "mac.h"
 #import <AppKit/AppKit.h>
 #import <dlfcn.h>
+#import <objc/runtime.h>
 #import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -74,10 +75,52 @@ static NSWindow *window_named(uint64_t id) {
     return nil;
 }
 
+// Files dropped on a window. The window library knows no drags, so its views are given these methods.
+
+static NSArray<NSURL *> *dragged_files(id<NSDraggingInfo> drag) {
+    return [drag.draggingPasteboard readObjectsForClasses:@[ NSURL.class ] options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+}
+
+static NSDragOperation drag_entered(NSView *view, SEL sel, id<NSDraggingInfo> drag) {
+    (void)view; (void)sel;
+    return (drag.draggingSourceOperationMask & NSDragOperationCopy) && dragged_files(drag).count ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+static BOOL drag_dropped(NSView *view, SEL sel, id<NSDraggingInfo> drag) {
+    (void)sel;
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSURL *u in dragged_files(drag)) if (u.path) [paths addObject:u.path];
+    NSString *name = view.window.identifier;
+    if (paths.count == 0 || ![name hasPrefix:@"bungur-"]) return NO;
+    const NSPoint at = [view convertPoint:drag.draggingLocation fromView:nil];
+    push_event(@{@"e" : @"drop", @"win" : @([name substringFromIndex:7].longLongValue), @"paths" : paths,
+                 @"x" : @(at.x), @"y" : @(view.isFlipped ? at.y : view.bounds.size.height - at.y)});
+    return YES;
+}
+
+static void take_drops(NSView *view) {
+    static Class taking;
+    if (!view) return;
+    Class kind = object_getClass(view);
+    if (!taking) {
+        // A class of its own, because the library's may be NSView itself, which every view in the app shares.
+        taking = objc_allocateClassPair(kind, "BungurDropView", 0);
+        if (!taking) return;
+        class_addMethod(taking, @selector(draggingEntered:), (IMP)drag_entered, "Q@:@");
+        class_addMethod(taking, @selector(draggingUpdated:), (IMP)drag_entered, "Q@:@");
+        class_addMethod(taking, @selector(performDragOperation:), (IMP)drag_dropped, "B@:@");
+        objc_registerClassPair(taking);
+    }
+    if (kind != class_getSuperclass(taking)) return;
+    object_setClass(view, taking);
+    [view registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+}
+
 void bungur_mac_tag(uint64_t id) {
     for (NSWindow *w in NSApp.windows.reverseObjectEnumerator) {
         if (!is_ours(w) || [w.identifier hasPrefix:@"bungur-"]) continue;
         w.identifier = [NSString stringWithFormat:@"bungur-%llu", id];
+        take_drops(w.contentView);
         return;
     }
 }

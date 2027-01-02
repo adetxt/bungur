@@ -31,6 +31,7 @@ pub fn App.hear(mut a: App, mut conns: Conns) needs { Desk } {
             }
             "open" => a.open_paths(mut conns, words_at(c, "paths"), .None)
             "here" => a.open_paths(mut conns, words_at(c, "paths"), .Some(flag_at(c, "tabs")))
+            "drop" => a.drop_files(number_at(c, "win").to_u64(), number_at(c, "x").to_f32(), number_at(c, "y").to_f32(), number_at(c, "w").to_f32(), number_at(c, "h").to_f32(), words_at(c, "paths"))
             "script" => {
                 let id = number_at(c, "id").to_u64()
                 let answer = if part(c, "body") is .Some(b) { a.serve(mut conns, b) } else { refusal("Invalid request.") }

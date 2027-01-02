@@ -24,7 +24,7 @@ Package {
             frameworks: ["AppKit", "Carbon", "Foundation", "UniformTypeIdentifiers"]
         }
         linux: Link {
-            c_sources: ["native/stub.c", "native/linux.c"]
+            c_sources: ["native/stub.c", "native/linux.c", "native/drops.c"]
             c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
             libs: ["dbus-1", "xcb"]
         }
