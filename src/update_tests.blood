@@ -193,3 +193,15 @@ test "build info parsing and version info formatting" {
     let text = version_info_text(info, Install { kind: .AppImage, arch: "x86_64" })
     assert text.contains("Bungur $VERSION (abc1234, 2027-01-02)") && text.contains("Install: AppImage")
 }
+
+test "settings update switches map cleanly onto auto-update values" {
+    assert auto_update_check_on("check") && auto_update_check_on("download") && !auto_update_check_on("off")
+    assert auto_update_download_on("download") && !auto_update_download_on("check") && !auto_update_download_on("off")
+    assert next_auto_update_check("download", false) == "off"
+    assert next_auto_update_check("off", true) == "check"
+    assert next_auto_update_download(true) == "download"
+    assert next_auto_update_download(false) == "check"
+    assert parse_category("General") == .Some(.General)
+    assert parse_category("hotkeys") == .Some(.Hotkeys)
+    assert without_setting("theme = dark\nauto-update = download\n", "auto-update") == "theme = dark\n"
+}
