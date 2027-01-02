@@ -90,6 +90,7 @@ fn start() -> u8 needs { Desk, std.tasks.Tasks } {
         }
     }
     let app = App { paths, pack, cfg, headless: !args.shot.is_empty() && !args.onscreen, keeps: args.shot.is_empty() || !args.data.is_empty() }
+    app.image_files = termview.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))
     app.load_state()
     let conns = Conns.new()
     let code = 0u8
