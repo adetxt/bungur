@@ -23,14 +23,34 @@ pub fn run_tool(program: str, args: [str], cwd: str, seconds: u64, limit: u64) -
 /// The first folder of the usual places and `PATH` that holds a program called `name`.
 /// The environment variables that jobs use, read once at the start: workers may not read them.
 @derive(Eq, Show)
-pub struct Around { pub path: str = "", pub user: str = "", pub token: str = "", pub codex: str = "", pub claude: str = "" }
+pub struct Around {
+    pub path: str = ""
+    pub user: str = ""
+    pub token: str = ""
+    pub codex: str = ""
+    pub claude: str = ""
+    pub install: Install = Install {}
+    pub update_base: str = ""
+    pub update_pubkey: str = ""
+}
 
-pub fn look_around() -> Around needs { std.sys.Env } {
+pub fn look_around() -> Around needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let token = std.sys.Env.var("GH_TOKEN") ?? ""
     if token.is_empty() { token = std.sys.Env.var("GITHUB_TOKEN") ?? "" }
     let claude = std.sys.Env.var("CLAUDE_SECURESTORAGE_CONFIG_DIR") ?? ""
     if claude.is_empty() { claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "" }
-    Around { path: std.sys.Env.var("PATH") ?? "", user: std.sys.Env.var("USER") ?? "", token, codex: std.sys.Env.var("CODEX_HOME") ?? "", claude }
+    let update_base = test_update_base()
+    let update_pubkey = if update_base.is_empty() { "" } else { (std.sys.Env.var("BUNGUR_UPDATE_TEST_PUBKEY") ?? "").trim() }
+    Around {
+        path: std.sys.Env.var("PATH") ?? ""
+        user: std.sys.Env.var("USER") ?? ""
+        token
+        codex: std.sys.Env.var("CODEX_HOME") ?? ""
+        claude
+        install: detect_install()
+        update_base
+        update_pubkey
+    }
 }
 
 /// Finds a program in `path` and the usual folders.
@@ -63,6 +83,8 @@ pub struct Request {
     /// A longer answer counts as a failure.
     pub limit: u64 = 1_048_576
     pub redirects: bool = false
+    /// Only used by local loopback test servers (`http://127.0.0.1:`). Production requests stay HTTPS-only.
+    pub allow_loopback_http: bool = false
 }
 
 /// `text` inside curl's double quotes; `.None` when it holds a control character.
@@ -74,8 +96,10 @@ fn curl_quoted(text: str) -> Option<str> {
 /// The settings curl reads for `q`. They go through its input, because a token among a program's
 /// arguments can be read by every program on the Mac.
 pub fn curl_settings(q: Request) -> Option<str> {
-    if !q.url.starts_with("https://") { return .None }
-    let out = "silent\ninclude\nsuppress-connect-headers\nproto = \"=https\"\nproto-redir = \"=https\"\nmax-time = ${q.seconds}\nmax-filesize = ${q.limit}\n"
+    let loopback = q.allow_loopback_http && q.url.starts_with("http://127.0.0.1:")
+    if !q.url.starts_with("https://") && !loopback { return .None }
+    let proto = if loopback { "=http" } else { "=https" }
+    let out = "silent\ninclude\nsuppress-connect-headers\nproto = \"$proto\"\nproto-redir = \"$proto\"\nmax-time = ${q.seconds}\nmax-filesize = ${q.limit}\n"
     if q.redirects { out.push("location\nmax-redirs = 5\n") }
     let .Some(url) = curl_quoted(q.url) else { return .None }
     out.push("url = $url\n")

@@ -1,65 +1,62 @@
-/// The settings page: its categories, its rows and the config file behind them.
+/// The settings page: its sections, its rows and the config file behind them.
 namespace bungur
 
 @derive(Copy, Eq, Show)
-pub enum Category { Font, Appearance, Cursor, Window, Behavior, Keyboard, Worktrees, Updates }
+pub enum Category { General, Appearance, Terminal, Window, Worktrees, Hotkeys }
+
+pub const ALL_CATEGORIES: [Category; 6] = [.General, .Appearance, .Terminal, .Window, .Worktrees, .Hotkeys]
 
 pub fn Category.title(c: Category) -> str {
     match c {
-        .Font => "Font"
+        .General => "General"
         .Appearance => "Appearance"
-        .Cursor => "Cursor"
+        .Terminal => "Terminal"
         .Window => "Window"
-        .Behavior => "Behavior"
-        .Keyboard => "Keyboard"
         .Worktrees => "Worktrees"
-        .Updates => "Updates"
+        .Hotkeys => "Hotkeys"
     }
 }
 
-pub fn Category.symbol(c: Category) -> str {
-    match c {
-        .Font => "textformat"
-        .Appearance => "paintpalette"
-        .Cursor => "cursorarrow"
-        .Window => "macwindow"
-        .Behavior => "slider.horizontal.3"
-        .Keyboard => "keyboard"
-        .Worktrees => "arrow.triangle.branch"
-        .Updates => "arrow.down.circle"
-    }
-}
-
-pub fn Category.detail(c: Category) -> str {
-    match c {
-        .Font => "Choose the typeface and text size for your terminals."
-        .Appearance => "Customize the colors and appearance of Bungur."
-        .Cursor => "Customize the shape and blinking of the terminal cursor."
-        .Window => "Set up window layout, tabs, and session restoration."
-        .Behavior => "Choose how your terminals handle selection, pasting, and new sessions."
-        .Keyboard => "Configure how modifier keys work in the terminal."
-        .Worktrees => "Choose where new Git worktrees are created."
-        .Updates => "Manage how Bungur checks for new versions."
+pub fn parse_category(name: str) -> Option<Category> {
+    match std.text.ascii_lower_str(name.trim()) {
+        "general" => .Some(.General)
+        "appearance" => .Some(.Appearance)
+        "terminal" => .Some(.Terminal)
+        "window" => .Some(.Window)
+        "worktrees" => .Some(.Worktrees)
+        "hotkeys" => .Some(.Hotkeys)
+        _ => .None
     }
 }
 
 pub enum Field {
+    /// Inline segmented choices (including On/Off switches).
+    Segment { title: str, detail: str, key: str, options: Vec<str> }
+    /// Dropdown picker for long lists (font family, theme, window theme).
     Pick { title: str, detail: str, key: str, options: Vec<str> }
+    /// Numeric stepper (font size).
+    Step { title: str, detail: str, key: str, fallback: u64, min: u64, max: u64 }
+    /// Free text input (opacity, padding).
     Text { title: str, detail: str, key: str }
+    UpdateCheck
+    UpdateDownload
+    CheckNow
     Tracker
     Placement
     Folder
-    CheckNow
+    HotkeysList
 }
 
 /// A click on the settings page.
 pub enum Knob {
     Show(Category)
-    /// Opens the list of choices for a key.
+    /// Opens the dropdown list of choices for a key.
     Open(str)
     Choose { key: str, value: Option<str> }
     Edit(str)
-    Tracker
+    UpdateCheck(bool)
+    UpdateDownload(bool)
+    Tracker(bool)
     Placement(bool)
     ChooseFolder
     ResetFolder
@@ -69,20 +66,23 @@ pub enum Knob {
 }
 
 pub struct Page {
-    pub category: Category = .Font
+    pub category: Category = .General
     pub path: str
     /// What the settings file itself says, and what the files read before it say.
     pub own: Vec<(str, str)> = []
     pub inherited: Vec<(str, str)> = []
     pub fonts: Vec<str> = []
     pub themes: Vec<str> = []
-    /// The key whose choices are shown, and where.
+    /// Read-only list of (action description, key chord text) for the Hotkeys section.
+    pub binds: Vec<(str, str)> = []
+    /// The key whose dropdown choices are shown, and where.
     pub open: str = ""
     pub open_x: f32 = 0.0
     pub open_y: f32 = 0.0
-    /// The key whose text is being typed.
+    /// The key whose text is being typed (`hotkeys_query` for the Hotkeys search box).
     pub edit: str = ""
     pub line: Line = Line {}
+    pub query: str = ""
     pub problem: str = ""
     pub folder: str = ""
     pub folder_set: bool = false
@@ -90,50 +90,83 @@ pub struct Page {
 
 const ON_OFF: [str; 2] = ["true", "false"]
 
+fn segment(title: str, detail: str, key: str, options: [str]) -> Field { Field.Segment { title: title.clone(), detail: detail.clone(), key: key.clone(), options: options.to_vec() } }
+
+fn switch_field(title: str, detail: str, key: str) -> Field { segment(title, detail, key, ON_OFF) }
+
 fn pick(title: str, detail: str, key: str, options: [str]) -> Field { Field.Pick { title: title.clone(), detail: detail.clone(), key: key.clone(), options: options.to_vec() } }
 
 fn text_field(title: str, detail: str, key: str) -> Field { Field.Text { title: title.clone(), detail: detail.clone(), key: key.clone() } }
 
+/// Whether automatic update checks are enabled for `auto-update` config value `mode`.
+pub fn auto_update_check_on(mode: str) -> bool { mode != "off" && mode != "false" }
+
+/// Whether automatic update downloads are enabled for `auto-update` config value `mode`.
+pub fn auto_update_download_on(mode: str) -> bool { mode == "download" }
+
+/// Maps toggling "Check for updates" onto the `auto-update` config value.
+/// Turning checks off also turns off automatic downloads.
+pub fn next_auto_update_check(current: str, on: bool) -> str {
+    if !on { return "off" }
+    if current == "download" { "download" } else { "check" }
+}
+
+/// Maps toggling "Download updates automatically" onto the `auto-update` config value.
+pub fn next_auto_update_download(on: bool) -> str { if on { "download" } else { "check" } }
+
+pub fn Page.auto_update_mode(p: Page) -> str {
+    if p.value("auto-update") is .Some(v) && !v.is_empty() { v } else { "check" }
+}
+
 pub fn Page.fields(p: Page) -> Vec<Field> {
     match p.category {
-        .Font => [
-            pick("Font family", "The monospace typeface used to display terminal text.", "font-family", p.fonts)
-            text_field("Font size", "The terminal text size, in points.", "font-size")
+        .General => [
+            Field.UpdateCheck
+            Field.UpdateDownload
+            Field.CheckNow
+            segment("Restore windows", "Reopen your windows when Bungur starts.", "window-save-state", ["always", "never", "default"])
+            switch_field("Quit after last window closes", "Exit Bungur when no windows remain open.", "quit-after-last-window-closed")
+            segment("Confirm before closing", "Ask before closing a terminal session.", "confirm-close-surface", ["true", "false", "always"])
+            Field.Tracker
         ]
         .Appearance => [
             pick("Theme", "The color palette used for terminal text and backgrounds.", "theme", p.themes)
-            pick("Window theme", "Choose whether the window follows the system appearance or terminal theme.", "window-theme", ["auto", "system", "light", "dark", "ghostty"])
+            pick("Window theme", "Follow the system appearance or the terminal theme.", "window-theme", ["auto", "system", "light", "dark", "ghostty"])
             text_field("Background opacity", "Window background opacity, from 0 (transparent) to 1 (opaque).", "background-opacity")
-            pick("Background blur", "Blur what is behind a transparent window background.", "background-blur", ON_OFF)
-            pick("Sidebar animation", "Show a bus driving through the city when there is room under the tabs.", "sidebar-animation", ON_OFF)
-            Field.Tracker
+            switch_field("Background blur", "Blur what is behind a transparent window background.", "background-blur")
+            switch_field("Sidebar animation", "Show a bus driving through the city when there is room under the tabs.", "sidebar-animation")
+            pick("Font family", "The monospace typeface used to display terminal text.", "font-family", p.fonts)
+            Field.Step { title: "Font size", detail: "The terminal text size, in points.", key: "font-size", fallback: 13, min: 8, max: 36 }
+            segment("Cursor style", "The shape of the cursor at the insertion point.", "cursor-style", ["block", "bar", "underline", "block_hollow"])
+            switch_field("Cursor blink", "Make the cursor blink while the terminal is focused.", "cursor-style-blink")
         ]
-        .Cursor => [
-            pick("Cursor style", "The shape of the cursor at the terminal's insertion point.", "cursor-style", ["block", "bar", "underline", "block_hollow"])
-            pick("Cursor blink", "Make the cursor blink while the terminal is focused.", "cursor-style-blink", ON_OFF)
+        .Terminal => [
+            switch_field("Copy on select", "Automatically copy selected terminal text to the clipboard.", "copy-on-select")
+            switch_field("Paste protection", "Ask before pasting potentially unsafe content.", "clipboard-paste-protection")
+            switch_field("Hide mouse while typing", "Hide the mouse pointer while entering terminal text.", "mouse-hide-while-typing")
+            segment("New tab position", "Open new tabs beside the current tab or at the end.", "window-new-tab-position", ["current", "end"])
+            switch_field("New windows keep working directory", "Start new windows in the current terminal's folder.", "window-inherit-working-directory")
         ]
-        .Window => [
-            text_field("Horizontal padding", "Space between terminal text and the left and right window edges.", "window-padding-x")
-            text_field("Vertical padding", "Space above and below the terminal text.", "window-padding-y")
-            pick("Titlebar style", "Choose how the window titlebar and tabs are displayed.", "macos-titlebar-style", ["native", "transparent", "tabs", "hidden"])
-            Field.Placement
-            pick("Restore windows", "Choose whether to reopen your windows when Bungur starts.", "window-save-state", ["always", "never", "default"])
-        ]
-        .Behavior => [
-            pick("Copy on select", "Automatically copy selected terminal text to the clipboard.", "copy-on-select", ON_OFF)
-            pick("Confirm before closing", "Choose when to ask before closing a terminal session.", "confirm-close-surface", ["true", "false", "always"])
-            pick("New tab position", "Open new tabs beside the current tab or at the end of the list.", "window-new-tab-position", ["current", "end"])
-            pick("Quit after last window closes", "Exit Bungur when there are no open windows.", "quit-after-last-window-closed", ON_OFF)
-            pick("Hide mouse while typing", "Hide the mouse pointer while entering terminal text.", "mouse-hide-while-typing", ON_OFF)
-            pick("Paste protection", "Ask for confirmation before pasting potentially unsafe content.", "clipboard-paste-protection", ON_OFF)
-            pick("New windows keep working directory", "Start new windows in the current terminal's working directory.", "window-inherit-working-directory", ON_OFF)
-        ]
-        .Keyboard => [pick("Option as Alt", "Choose which Option keys send Alt key sequences to terminal programs.", "macos-option-as-alt", ["true", "false", "left", "right"])]
+        .Window => {
+            let out: Vec<Field> = [
+                text_field("Horizontal padding", "Space between terminal text and the left and right edges.", "window-padding-x")
+                text_field("Vertical padding", "Space above and below the terminal text.", "window-padding-y")
+            ]
+            if on_mac() {
+                out.push(segment("Titlebar style", "How the window titlebar and tabs are displayed.", "macos-titlebar-style", ["native", "transparent", "tabs", "hidden"]))
+            }
+            out.push(Field.Placement)
+            out
+        }
         .Worktrees => [Field.Folder]
-        .Updates => [
-            pick("Automatic updates", "Choose whether Bungur checks for updates and downloads them automatically.", "auto-update", ["off", "check", "download"])
-            Field.CheckNow
-        ]
+        .Hotkeys => {
+            let out: Vec<Field> = []
+            if on_mac() {
+                out.push(segment("Option as Alt", "Which Option keys send Alt sequences to terminal programs.", "macos-option-as-alt", ["true", "false", "left", "right"]))
+            }
+            out.push(Field.HotkeysList)
+            out
+        }
     }
 }
 
@@ -141,18 +174,22 @@ pub fn Page.fields(p: Page) -> Vec<Field> {
 pub fn option_label(key: str, value: str) -> str {
     match key {
         "font-family" | "theme" => return value.clone()
-        "window-save-state" => if value == "default" { return "Follow macOS" }
+        "window-save-state" => if value == "default" { return "Default" }
         "confirm-close-surface" => match value {
-            "true" => return "If a process is running"
+            "true" => return "If busy"
             "false" => return "Never"
+            "always" => return "Always"
             _ => {}
         }
-        "window-new-tab-position" => return if value == "end" { "At the end" } else { "Next to current tab" }
+        "window-new-tab-position" => return if value == "end" { "End" } else { "Next to current" }
         "macos-option-as-alt" => match value {
-            "left" => return "Left Option only"
-            "right" => return "Right Option only"
+            "true" => return "Both"
+            "false" => return "Off"
+            "left" => return "Left"
+            "right" => return "Right"
             _ => {}
         }
+        "cursor-style" => if value == "block_hollow" { return "Hollow" }
         "auto-update" => if value == "download" { return "Check and download" }
         _ => {}
     }
@@ -161,6 +198,27 @@ pub fn option_label(key: str, value: str) -> str {
         "false" => "Off"
         "" => ""
         _ => "${ascii_upper(value[0..1])}${value[1..value.len()].clone().replace("_", " ")}"
+    }
+}
+
+/// The default value shown as active when neither Bungur nor Ghostty sets `key`.
+pub fn default_option(key: str) -> str {
+    match key {
+        "window-save-state" => "default"
+        "quit-after-last-window-closed" => "false"
+        "confirm-close-surface" => "true"
+        "background-blur" => "false"
+        "sidebar-animation" => "true"
+        "cursor-style" => "block"
+        "cursor-style-blink" => "true"
+        "copy-on-select" => "false"
+        "clipboard-paste-protection" => "true"
+        "mouse-hide-while-typing" => "false"
+        "window-new-tab-position" => "current"
+        "window-inherit-working-directory" => "true"
+        "macos-titlebar-style" => "transparent"
+        "macos-option-as-alt" => "false"
+        _ => ""
     }
 }
 
@@ -180,6 +238,14 @@ pub fn Page.own_value(p: Page, key: str) -> Option<str> { last_value(p.own, key)
 
 /// The value in force: the settings file's own, or one from a file read before it.
 pub fn Page.value(p: Page, key: str) -> Option<str> { if p.own_value(key) is .Some(v) { .Some(v) } else { last_value(p.inherited, key) } }
+
+/// Parses a numeric setting with fallback and bounds.
+pub fn Page.number_value(p: Page, key: str, fallback: u64, min: u64, max: u64) -> u64 {
+    let raw = p.value(key) ?? ""
+    let dot = raw.find(".") catch { NotFound => raw.len() }
+    let n = std.num.parse_u64(raw[0..dot].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return fallback }
+    std.num.clamp<u64>(n, min, max)
+}
 
 /// The choices a list offers. A value that is not one of them stays available, so opening settings loses nothing.
 pub fn choices(now: Option<str>, options: [str]) -> Vec<str> {
@@ -201,11 +267,27 @@ pub fn without_setting(text: str, key: str) -> str {
     out
 }
 
+fn collect_binds(binds: [Bind]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for b in binds {
+        if !b.table.is_empty() || b.chords.is_empty() || b.does.is_empty() { continue }
+        let keys: Vec<str> = []
+        for c in b.chords { keys.push(c.text()) }
+        let label = b.does.replace("_", " ")
+        out.push((label, std.text.join(keys, " ")))
+    }
+    out
+}
+
 // Behaviour
 
 /// Opens the settings page in window `li`.
 pub fn App.open_settings(mut a: App, li: u64) needs { Desk } {
     let page = Page { path: a.settings_path(), fonts: fixed_fonts(), themes: theme_names(a.pack) }
+    if a.headless {
+        let tab = (std.sys.Env.var("BUNGUR_TEST_SETTINGS_TAB") ?? "").trim()
+        if parse_category(tab) is .Some(c) { page.category = c }
+    }
     a.read_page(mut page)
     a.lives[li].win.card = .None
     a.lives[li].win.tip = .None
@@ -220,6 +302,7 @@ fn App.read_page(a: App, mut p: Page) needs { std.sys.Fs } {
     p.own = config_pairs(read_file(p.path) ?? "")
     p.inherited.clear()
     for f in config_files(a.paths) { if f != p.path && read_file(f) is .Some(text) { for pair in config_pairs(text) { p.inherited.push(pair.clone()) } } }
+    p.binds = collect_binds(a.cfg.binds)
     p.folder = a.trees_root()
     p.folder_set = !a.saved.worktree_root.is_empty()
 }
@@ -238,6 +321,11 @@ pub fn App.write_setting(mut a: App, key: str, value: Option<str>) -> Option<str
 /// Saves the text being typed. False when it could not be written.
 fn App.save_edit(mut a: App, mut p: Page) -> bool needs { Desk } {
     if p.edit.is_empty() { return true }
+    if p.edit == "hotkeys_query" {
+        p.query = p.line.text.clone()
+        p.edit = ""
+        return true
+    }
     let text = p.line.text.trim()
     let now = p.own_value(p.edit)
     let next: Option<str> = if text.is_empty() { .None } else { .Some(text) }
@@ -260,7 +348,7 @@ pub fn App.turn_knob(mut a: App, li: u64, knob: Knob) needs { Desk } {
     let stay = match knob { .Edit(key) => key == p.edit, _ => false }
     if !stay && !a.save_edit(mut p) { a.lives[li].win.modal = Modal.Settings(p); return }
     match knob {
-        .Show(c) => p.category = c
+        .Show(c) => { p.category = c; p.query = ""; p.edit = "" }
         .Open(key) => if was_open != key {
             let id = ui.key("window").child("page").child("body").child("main").child("form").child("rows").child(key).child("face")
             if a.lives[li].scene.rect_of(id) is .Some(r) { p.open_x = r.right(); p.open_y = r.y + 24.0 }
@@ -270,11 +358,29 @@ pub fn App.turn_knob(mut a: App, li: u64, knob: Knob) needs { Desk } {
             p.problem = a.write_setting(key, value) ?? ""
             a.read_page(mut p)
         }
+        .UpdateCheck(on) => {
+            let next = next_auto_update_check(p.auto_update_mode(), on)
+            p.problem = a.write_setting("auto-update", .Some(next)) ?? ""
+            a.read_page(mut p)
+        }
+        .UpdateDownload(on) => {
+            if !a.install.can_self_update() || !auto_update_check_on(p.auto_update_mode()) {
+                // Disabled for package-manager installs or when checks are off.
+            } else {
+                let next = next_auto_update_download(on)
+                p.problem = a.write_setting("auto-update", .Some(next)) ?? ""
+                a.read_page(mut p)
+            }
+        }
         .Edit(key) => if !stay {
-            p.line = Line.of(p.value(key) ?? "")
+            if key == "hotkeys_query" {
+                p.line = Line.of(p.query)
+            } else {
+                p.line = Line.of(p.value(key) ?? "")
+            }
             p.edit = key.clone()
         }
-        .Tracker => { a.saved.tracker = !a.saved.tracker; a.stale = true }
+        .Tracker(on) => { a.saved.tracker = on; a.stale = true }
         .Placement(v) => { a.saved.plus_in_title = v; a.stale = true }
         .ChooseFolder => a.ask_path(.Folder, "Choose where Bungur creates worktrees.", "Choose", p.folder, .TreesIn(a.lives[li].win.id))
         .ResetFolder => { a.saved.worktree_root = ""; a.read_page(mut p) }
@@ -286,4 +392,3 @@ pub fn App.turn_knob(mut a: App, li: u64, knob: Knob) needs { Desk } {
     if a.lives[li].win.modal is .None { a.lives[li].win.modal = Modal.Settings(p) }
     a.lives[li].dirty = true
 }
-

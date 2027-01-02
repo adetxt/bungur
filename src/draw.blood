@@ -227,7 +227,6 @@ fn draw_modal(w: Win, l: Look, mut v: ui.View<Msg>) {
             .Notice { title, detail } => sheet(w, l, title, detail, "OK", "", Msg.CloseModal, mut v) { mut _v => {} }
             .Clip { kind, text, .. } => draw_clip(w, l, kind, text, mut v)
             .Quota(p) => draw_quota(w, l, p, mut v)
-            .Update => draw_update(w, l, mut v)
             .About => draw_about(w, l, mut v)
             .Tree(t) => draw_tree(w, l, t, mut v)
             .Trees(t) => draw_trees(w, l, t, mut v)

@@ -4,6 +4,41 @@ namespace bungur
 /// The GitHub repository whose releases are offered.
 const RELEASES: str = "adetxt/bungur"
 
+/// Ed25519 public key (hex, 32 bytes) used to verify `SHA256SUMS.txt.sig`.
+pub const RELEASE_SIGNING_KEY_HEX: str = "6748f36bf7ae4d77e0c56a77b8bbfa97228750fa706f462630e2b2dc84a3dcad"
+
+/// Maximum update package size (250 MB) and download timeout (10 minutes).
+const MAX_DOWNLOAD_BYTES: u64 = 262_144_000
+const DOWNLOAD_TIMEOUT_SECS: u64 = 600
+
+@derive(Copy, Eq, Show)
+pub enum InstallKind {
+    MacBundle
+    AppImage
+    Deb
+    Other
+}
+
+@derive(Eq, Show)
+pub struct Install {
+    pub kind: InstallKind = .Other
+    /// Bundle path on macOS, `$APPIMAGE` path on Linux AppImage, empty otherwise.
+    pub target: str = ""
+    /// CPU architecture string: `apple`, `intel`, `x86_64`, `aarch64`.
+    pub arch: str = ""
+}
+
+pub fn Install.can_self_update(i: Install) -> bool { i.kind == .MacBundle || i.kind == .AppImage }
+
+pub fn Install.label(i: Install) -> str {
+    match i.kind {
+        .MacBundle => "macOS app"
+        .AppImage => "AppImage"
+        .Deb => "deb"
+        .Other => "source / other"
+    }
+}
+
 @derive(Eq, Show)
 pub struct Asset { pub name: str, pub url: str, pub size: u64 = 0 }
 
@@ -15,6 +50,10 @@ pub struct Release {
     pub published: i64 = 0
     pub package: Option<Asset> = .None
     pub checksum: Option<Asset> = .None
+    pub sums: Option<Asset> = .None
+    pub sig: Option<Asset> = .None
+    /// True when this install can auto-download and install the release (signed checksums present).
+    pub installable: bool = false
 }
 
 @derive(Eq, Show)
@@ -31,18 +70,57 @@ pub enum Update {
     Ready { staged: str, version: str }
 }
 
-/// The text of the pill at the bottom right; empty when there is none.
+/// Megabytes with one decimal place, e.g. `4.3`.
+pub fn megabytes(bytes: u64) -> str {
+    let tenths = (bytes + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// The short text for the bottom-right update pill; empty when there is none.
 pub fn Update.text(u: Update) -> str {
     match u {
         .Idle => ""
-        .Checking { quiet } => if quiet { "" } else { "Checking for Updates…" }
-        .Found { release } => "Update Available: ${release.version}"
-        .UpToDate { .. } => "No Updates Available"
+        .Checking { quiet } => if quiet { "" } else { "checking for updates" }
+        .Found { release } => "${release.version} is out"
+        .UpToDate { .. } => "bungur $VERSION is the newest version"
         .Failed { why } => why.clone()
-        .Downloading { release, got } => if release.fraction(got) is .Some(f) { "Downloading: ${percent(f)}%" } else { "Downloading…" }
-        .Preparing(share) => "Preparing: $share%"
-        .Ready { .. } => "Restart to Complete Update"
+        .Downloading { release, got } => if release.fraction(got) is .Some(f) { "${release.version}, ${percent(f)}%" } else { "downloading ${release.version}" }
+        .Preparing(_) => "checking"
+        .Ready { version, .. } => "$version is ready"
     }
+}
+
+/// The status line shown inside the About dialog, matching bloodmark's wording.
+pub fn Update.words(u: Update) -> str {
+    match u {
+        .Idle => ""
+        .Checking { .. } => "checking for updates"
+        .UpToDate { .. } => "bungur $VERSION is the newest version"
+        .Found { release } => "${release.version} is out, you have $VERSION"
+        .Downloading { release, got } => {
+            if release.package is .Some(p) && p.size > 0 {
+                "downloading ${release.version}, ${megabytes(got)} of ${megabytes(p.size)} MB"
+            } else {
+                "downloading ${release.version}"
+            }
+        }
+        .Preparing(_) => "checking the download"
+        .Ready { version, .. } => "$version is ready"
+        .Failed { why } => why.clone()
+    }
+}
+
+/// Plain-text version summary placed on the clipboard by "copy version info".
+pub fn version_info_text(build: BuildInfo, install: Install) -> str {
+    let os = if on_mac() { "macOS" } else { "Linux" }
+    let arch = if install.arch.is_empty() { "unknown" } else { install.arch.clone() }
+    let meta = ""
+    if !build.commit.is_empty() { meta.push(" (${build.commit}") }
+    if !build.date.is_empty() {
+        if meta.is_empty() { meta.push(" (${build.date}") } else { meta.push(", ${build.date}") }
+    }
+    if !meta.is_empty() { meta.push(")") }
+    "Bungur $VERSION$meta\nOS: $os ($arch)\nInstall: ${install.label()}"
 }
 
 /// The longer line the command palette shows.
@@ -116,9 +194,111 @@ fn without_zeros(n: str) -> str {
     n[i..n.len()].clone()
 }
 
-/// Reads GitHub's answer about the latest release, whose package for this Mac ends in `ending`. `.None` means there is
-/// nothing newer than `current`.
-pub fn read_release(r: Reply, current: str, ending: str) -> Result<Option<Release>, str> {
+/// Pure install-type detection, separated for unit tests.
+pub fn detect_install_from(is_mac: bool, exe_path: str, arch: str, appdir: str, appimage: str, appimage_exists: bool, marker: str) -> Install {
+    if is_mac {
+        let at = exe_path.find(".app/Contents/MacOS/") catch { NotFound => return Install { kind: .Other, arch: arch.clone() } }
+        return Install { kind: .MacBundle, target: exe_path[0..at + 4].clone(), arch: arch.clone() }
+    }
+    let m = marker.trim()
+    if m == "deb" { return Install { kind: .Deb, arch: arch.clone() } }
+    if (m == "appimage" || m.is_empty()) && !appdir.is_empty() && exe_path.starts_with("$appdir/") && appimage.starts_with("/") && appimage_exists {
+        return Install { kind: .AppImage, target: appimage.clone(), arch: arch.clone() }
+    }
+    Install { kind: .Other, arch: arch.clone() }
+}
+
+/// Commit and date written into packaged builds.
+@derive(Eq, Show)
+pub struct BuildInfo { pub commit: str = "", pub date: str = "" }
+
+/// Parses `commit=...` and `date=...` lines from a `build-info` file.
+pub fn parse_build_info(text: str) -> BuildInfo {
+    let out = BuildInfo {}
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("commit=") { out.commit = t[7..t.len()].trim() }
+        if t.starts_with("date=") { out.date = t[5..t.len()].trim() }
+    }
+    out
+}
+
+/// Reads build metadata packaged beside the executable (macOS Resources or Linux share/bungur).
+pub fn read_build_info() -> BuildInfo needs { std.sys.Fs, std.sys.Process } {
+    let raw_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return BuildInfo {} }
+    let exe = std.sys.Fs.resolve(raw_exe) catch { std.sys.IoError { .. } => raw_exe }
+    let bin = std.path.parent(exe) catch { NotFound => return BuildInfo {} }
+    let prefix = std.path.parent(bin) catch { NotFound => return BuildInfo {} }
+    let path = if on_mac() { "$prefix/Resources/build-info" } else { "$prefix/share/bungur/build-info" }
+    parse_build_info(read_file(path) ?? "")
+}
+
+/// Reads the packaging marker placed at `<prefix>/share/bungur/install-kind`, if any.
+fn read_install_marker(exe_path: str) -> str needs { std.sys.Fs } {
+    let bin = std.path.parent(exe_path) catch { NotFound => return "" }
+    let prefix = std.path.parent(bin) catch { NotFound => return "" }
+    (read_file("$prefix/share/bungur/install-kind") ?? "").trim()
+}
+
+/// Detects the current installation kind and CPU architecture.
+pub fn detect_install() -> Install needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let is_mac = on_mac()
+    let arch = host_arch(is_mac)
+    let raw_exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return Install { kind: .Other, arch } }
+    let exe = std.sys.Fs.resolve(raw_exe) catch { std.sys.IoError { .. } => raw_exe }
+    if is_mac { return detect_install_from(true, exe, arch, "", "", false, "") }
+    let marker = if exe.is_empty() { "" } else { read_install_marker(exe) }
+    let appdir = std.sys.Env.var("APPDIR") ?? ""
+    let appimage = std.sys.Env.var("APPIMAGE") ?? ""
+    let has_img = !appimage.is_empty() && appimage.starts_with("/") && exists(appimage)
+    detect_install_from(false, exe, arch, appdir, appimage, has_img, marker)
+}
+
+fn host_arch(is_mac: bool) -> str needs { std.sys.Process, std.sys.Env } {
+    if is_mac {
+        if run_tool("/usr/sbin/sysctl", ["-n", "hw.optional.arm64"], "", 5, 64) is .Some(r) && r.out.trim() == "1" { return "apple" }
+        return "intel"
+    }
+    match std.os.uname_arch() {
+        .Some(.Aarch64) => "aarch64"
+        _ => "x86_64"
+    }
+}
+
+pub const APPLE_PACKAGE: str = "-apple.dmg"
+pub const INTEL_PACKAGE: str = "-intel.dmg"
+pub const LINUX_X86_64_APPIMAGE: str = "-x86_64.AppImage"
+pub const LINUX_AARCH64_APPIMAGE: str = "-aarch64.AppImage"
+pub const LINUX_AMD64_DEB: str = "_amd64.deb"
+pub const LINUX_ARM64_DEB: str = "_arm64.deb"
+
+/// The asset suffix expected for `install`, or empty when no package asset is needed.
+pub fn package_ending_for(install: Install) -> str {
+    match install.kind {
+        .MacBundle => if install.arch == "apple" { APPLE_PACKAGE } else { INTEL_PACKAGE }
+        .AppImage => if install.arch == "aarch64" { LINUX_AARCH64_APPIMAGE } else { LINUX_X86_64_APPIMAGE }
+        .Deb => if install.arch == "aarch64" { LINUX_ARM64_DEB } else { LINUX_AMD64_DEB }
+        .Other => if install.arch == "apple" { APPLE_PACKAGE } else if install.arch == "intel" { INTEL_PACKAGE } else { "" }
+    }
+}
+
+/// Only accepts a loopback HTTP test server URL (`http://127.0.0.1:...`) from `BUNGUR_UPDATE_TEST_URL`.
+pub fn test_update_base() -> str needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("BUNGUR_UPDATE_TEST_URL") ?? "").trim()
+    if !raw.starts_with("http://127.0.0.1:") { return "" }
+    if raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw }
+}
+
+/// Whether an asset download URL is allowed. Production builds accept HTTPS URLs under this repo's releases only.
+pub fn allowed_asset_url(url: str, base_override: str) -> bool {
+    if !base_override.is_empty() && base_override.starts_with("http://127.0.0.1:") {
+        return url.starts_with("$base_override/")
+    }
+    url.starts_with("https://github.com/$RELEASES/releases/download/")
+}
+
+/// Reads GitHub's answer about the latest release for `install`. `.None` means there is nothing newer than `current`.
+pub fn read_release_for(r: Reply, current: str, install: Install, base_override: str) -> Result<Option<Release>, str> {
     match r.status {
         200u32 => {}
         404u32 => return .Ok(.None)
@@ -142,12 +322,21 @@ pub fn read_release(r: Reply, current: str, ending: str) -> Result<Option<Releas
         }
         let out = Release { version, page: c.field("html_url")?.as_str()? }
         if c.opt_str("published_at")? is .Some(when) { out.published = std.time.parse_rfc3339(when)?.ns / 1_000_000_000 }
+        let ending = package_ending_for(install)
         for a in assets {
-            // A name with a slash could write outside the update folder.
-            if out.package is .None && a.name.ends_with(ending) && !a.name.contains("/") && !a.name.starts_with(".") { out.package = .Some(a.clone()) }
+            if a.name.contains("/") || a.name.starts_with(".") { continue }
+            if !allowed_asset_url(a.url, base_override) { continue }
+            if a.name == "SHA256SUMS.txt" { out.sums = .Some(a.clone()) }
+            if a.name == "SHA256SUMS.txt.sig" { out.sig = .Some(a.clone()) }
+            if !ending.is_empty() && out.package is .None && a.name.ends_with(ending) { out.package = .Some(a.clone()) }
         }
-        let .Some(p) = out.package else { return .Err("The latest release has no installable package for this platform.") }
-        for a in assets { if a.name == "${p.name}.sha256" { out.checksum = .Some(a.clone()) } }
+        if out.package is .Some(p) {
+            for a in assets {
+                if a.name == "${p.name}.sha256" && allowed_asset_url(a.url, base_override) { out.checksum = .Some(a.clone()) }
+            }
+        }
+        // Self-updating installs require a matching package plus signed SHA256SUMS.txt; otherwise fall back to notify-and-link.
+        out.installable = install.can_self_update() && out.package is .Some(_) && out.sums is .Some(_) && out.sig is .Some(_)
         .Ok(.Some(out))
     } catch {
         std.json.Bad { .. } => .Err("The release information from GitHub couldn't be read.")
@@ -155,18 +344,19 @@ pub fn read_release(r: Reply, current: str, ending: str) -> Result<Option<Releas
     }
 }
 
-pub const APPLE_PACKAGE: str = "-apple.dmg"
-pub const INTEL_PACKAGE: str = "-intel.dmg"
-
-/// How the package for this Mac's chip ends. It asks the system, so an Intel copy on an Apple chip gets the Apple one.
-fn package_ending() -> str needs { std.sys.Process } {
-    if run_tool("/usr/sbin/sysctl", ["-n", "hw.optional.arm64"], "", 5, 64) is .Some(r) && r.out.trim() == "1" { APPLE_PACKAGE } else { INTEL_PACKAGE }
-}
-
-/// Asks GitHub for a newer release. Blocks.
-pub fn check_release(current: str) -> Result<Option<Release>, str> needs { std.sys.Process } {
-    let q = Request { url: "https://api.github.com/repos/$RELEASES/releases/latest", headers: ["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28", "User-Agent: Bungur"] }
-    match fetch(q) { .Some(r) => read_release(r, current, package_ending()), .None => .Err("Couldn't reach GitHub. Check your connection and try again.") }
+/// Asks GitHub (or the loopback test server) for a newer release. Blocks.
+pub fn check_release(current: str, around: Around) -> Result<Option<Release>, str> needs { std.sys.Process } {
+    let base = around.update_base.clone()
+    let url = if base.is_empty() { "https://api.github.com/repos/$RELEASES/releases/latest" } else { "$base/releases/latest" }
+    let q = Request {
+        url,
+        headers: ["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28", "User-Agent: Bungur"],
+        allow_loopback_http: !base.is_empty()
+    }
+    match fetch(q) {
+        .Some(r) => read_release_for(r, current, around.install, base)
+        .None => .Err("Couldn't reach GitHub. Check your connection and try again.")
+    }
 }
 
 /// The digest in `shasum` output or a bare one, in lower case.
@@ -180,21 +370,78 @@ pub fn parse_checksum(text: str) -> Option<str> {
     .Some(sum)
 }
 
+/// Finds the SHA-256 hex digest for `filename` inside a `SHA256SUMS.txt` file.
+pub fn parse_sums_entry(text: str, filename: str) -> Option<str> {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() < 66 { continue }
+        let .Some(sum) = parse_checksum(t[0..64].clone()) else { continue }
+        let rest = t[64..t.len()].trim()
+        let name = if rest.starts_with("*") { rest[1..rest.len()].clone() } else { rest }
+        if name == filename { return .Some(sum) }
+    }
+    .None
+}
+
+/// Decodes a 64-byte Ed25519 signature from either raw bytes (64 bytes) or base64 text.
+pub fn parse_signature(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len == 64 { return .Some(raw.to_vec()) }
+    let text = (std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .None }).trim()
+    if text.is_empty() { return .None }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { std.Malformed { .. } => return .None }
+    if decoded.len() == 64 { .Some(decoded) } else { .None }
+}
+
+/// Verifies an Ed25519 signature over `sums_bytes` against `key_hex` (64 hex chars = 32 bytes).
+pub fn verify_checksums_signature(key_hex: str, sums_bytes: [u8], sig_bytes: [u8]) -> bool {
+    let key: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(key_hex.trim(), mut key) catch { std.Malformed { .. } => return false }
+    if n != 32 { return false }
+    let .Some(sig) = parse_signature(sig_bytes) else { return false }
+    std.crypto.ed25519_verify_bytes(key, sums_bytes, sig.view_of()) == .Valid
+}
+
+/// Computes the lower-case SHA-256 hex digest of the file at `path` using `std.crypto.Sha256`.
+pub fn sha256_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_regular_bounded(path, MAX_DOWNLOAD_BYTES + 1)? } catch { std.sys.IoError { .. } => return .None }
+    if data.len() > MAX_DOWNLOAD_BYTES { return .None }
+    let h = std.crypto.Sha256.new()
+    h.update(data.view_of())
+    let digest = h.finish()
+    .Some(std.enc.hex_32(digest))
+}
+
 /// Where the package of `r` is put while it arrives. Removing that file stops the download.
 pub fn part_path(folder: str, r: Release) -> str { "$folder/${if r.package is .Some(p) { p.name.clone() } else { "update" }}" }
 
-/// Downloads the package of `r` into `folder` and compares it with its published checksum. Blocks.
-pub fn download(r: Release, folder: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+fn signing_key_hex(around: Around) -> str {
+    if !around.update_base.is_empty() && around.update_pubkey.len() == 64 { return around.update_pubkey.clone() }
+    RELEASE_SIGNING_KEY_HEX
+}
+
+/// Downloads the package of `r` into `folder` and verifies the signed `SHA256SUMS.txt` and file digest. Blocks.
+pub fn download(r: Release, folder: str, around: Around) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
     let .Some(p) = r.package else { return .Err("The latest release has no installable package for this platform.") }
-    let unchecked = "The release doesn't publish a checksum for its package, so it won't be installed."
-    let .Some(c) = r.checksum else { return .Err(unchecked) }
-    let .Some(sums) = fetch(Request { url: c.url.clone(), headers: ["User-Agent: Bungur"], limit: 4096, redirects: true }) else { return .Err("Couldn't reach GitHub. Check your connection and try again.") }
-    let text = std.text.from_utf8_slice(sums.body) catch { std.Malformed { .. } => return .Err(unchecked) }
-    let .Some(want) = parse_checksum(text) else { return .Err(unchecked) }
+    let base = around.update_base.clone()
+    let loopback = !base.is_empty()
+    if !allowed_asset_url(p.url, base) { return .Err("The update package URL is not allowed.") }
+    let unsigned = "The release signature is missing or invalid, so it won't be installed automatically."
+    let .Some(sums_asset) = r.sums else { return .Err(unsigned) }
+    let .Some(sig_asset) = r.sig else { return .Err(unsigned) }
+    if !allowed_asset_url(sums_asset.url, base) || !allowed_asset_url(sig_asset.url, base) { return .Err(unsigned) }
+    let .Some(sums) = fetch(Request { url: sums_asset.url.clone(), headers: ["User-Agent: Bungur"], limit: 65_536, redirects: true, allow_loopback_http: loopback }) else { return .Err("Couldn't reach GitHub. Check your connection and try again.") }
+    if sums.status != 200u32 { return .Err(unsigned) }
+    let .Some(sig) = fetch(Request { url: sig_asset.url.clone(), headers: ["User-Agent: Bungur"], limit: 4096, redirects: true, allow_loopback_http: loopback }) else { return .Err("Couldn't reach GitHub. Check your connection and try again.") }
+    if sig.status != 200u32 { return .Err(unsigned) }
+    if !verify_checksums_signature(signing_key_hex(around), sums.body.view_of(), sig.body.view_of()) { return .Err(unsigned) }
+    let text = std.text.from_utf8_slice(sums.body) catch { std.Malformed { .. } => return .Err(unsigned) }
+    let .Some(want) = parse_sums_entry(text, p.name) else { return .Err("The release doesn't publish a checksum for its package, so it won't be installed.") }
+    let _ = try std.sys.Fs.make_dir_all(folder)
     let to = part_path(folder, r)
     if !write_file(to, "") { return .Err("The update couldn't be downloaded: couldn't write the file") }
+    let proto = if loopback { "=http" } else { "=https" }
     let cmd = std.sys.command("/usr/bin/curl")
-    cmd.args = ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--connect-timeout", "10", "--speed-limit", "1", "--speed-time", "30", "-A", "Bungur", "-o", to.clone(), "--", p.url.clone()]
+    cmd.args = ["-q", "-fsSL", "--proto", proto.clone(), "--proto-redir", proto, "--max-redirs", "5", "--connect-timeout", "10", "--max-time", "$DOWNLOAD_TIMEOUT_SECS", "--max-filesize", "$MAX_DOWNLOAD_BYTES", "--speed-limit", "1", "--speed-time", "30", "-A", "Bungur", "-o", to.clone(), "--", p.url.clone()]
     cmd.stdout = .Null
     cmd.stderr = .Null
     let ok = try {
@@ -208,8 +455,7 @@ pub fn download(r: Release, folder: str) -> Result<str, str> needs { std.sys.Pro
         drop_file(to)
         return .Err("Couldn't reach GitHub. Check your connection and try again.")
     }
-    let sum = run_tool("/usr/bin/shasum", ["-a", "256", "--", to.clone()], "", 300, 65_536)
-    if sum is .Some(s) && s.code == 0i32 && parse_checksum(s.out) == .Some(want) { return .Ok(to) }
+    if sha256_file(to) == .Some(want) { return .Ok(to) }
     drop_file(to)
     .Err("The downloaded update didn't match its published checksum and was discarded.")
 }
@@ -239,41 +485,59 @@ fn bundle_id(app: str) -> str needs { std.sys.Process } {
     match run_tool("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", "$app/Contents/Info.plist"], "", 10, 4096) { .Some(r) => if r.code == 0i32 { r.out.trim() } else { "" }, .None => "" }
 }
 
+fn bundle_version(app: str) -> str needs { std.sys.Process } {
+    match run_tool("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$app/Contents/Info.plist"], "", 10, 4096) { .Some(r) => if r.code == 0i32 { r.out.trim() } else { "" }, .None => "" }
+}
+
 fn said(r: Option<Ran>) -> str { match r { .Some(x) => x.err.trim(), .None => "it did not finish" } }
 
 fn fine(r: Option<Ran>) -> bool { r is .Some(x) && x.code == 0i32 }
 
-/// Copies the app out of the disk image `package` and puts it beside `bundle`. It must be the same app and
-/// its signature must hold. `done` hears how far it is, in percent. Blocks.
-pub fn stage(package: str, bundle: str, folder: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+fn report(done: std.sync.Channel<Done>, share: u64) needs { Waker } { if done.send(Done.Prepared(share)).is_ok() { Waker.wake() } }
+
+/// Prepares a downloaded update package for `install`, verifying version and integrity. Blocks.
+pub fn stage_for(install: Install, package: str, expected_version: str, folder: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+    match install.kind {
+        .MacBundle => stage_mac(package, install.target, expected_version, folder, done)
+        .AppImage => stage_appimage(package, install.target, expected_version, done)
+        .Deb | .Other => .Err("This installation cannot update itself automatically.")
+    }
+}
+
+/// Copies the app out of the disk image `package` and puts it beside `bundle`.
+/// Accepts ad-hoc-signed Mac updates in all cases; trust comes from the Ed25519 signature on `SHA256SUMS.txt`.
+pub fn stage_mac(package: str, bundle: str, expected_version: str, folder: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+    if bundle.contains("/AppTranslocation/") { return .Err("Move bungur to your Applications folder first, then open it from there") }
     report(done, 0)
     let at = "$folder/mount"
     if (try std.sys.Fs.make_dir_all(at)).is_err() { return .Err("Couldn't prepare the update.") }
     let opened = run_tool("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", at.clone(), package.clone()], "", 120, 1_048_576)
     if !fine(opened) { return .Err("Couldn't open the update package: ${said(opened)}") }
     report(done, 20)
-    let out = stage_from(at, bundle, done)
+    let out = stage_mac_from(at, bundle, expected_version, done)
     let _ = run_tool("/usr/bin/hdiutil", ["detach", "-force", at], "", 60, 1_048_576)
     out
 }
 
-fn report(done: std.sync.Channel<Done>, share: u64) needs { Waker } { if done.send(Done.Prepared(share)).is_ok() { Waker.wake() } }
-
-fn stage_from(at: str, bundle: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+fn stage_mac_from(at: str, bundle: str, expected_version: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
     let source = ""
     let entries = try { std.sys.Fs.list(at)? } catch { std.sys.IoError { .. } => return .Err("The update does not contain an app.") }
     for e in entries { if source.is_empty() && e.name.ends_with(".app") { source = "$at/${e.name}" } }
     if source.is_empty() { return .Err("The update does not contain an app.") }
     let id = bundle_id(source)
-    if id.is_empty() { return .Err("The update does not contain a valid app.") }
-    if id != bundle_id(bundle) { return .Err("The update is for a different app.") }
+    if id != "com.adetxt.bungur" { return .Err("The update is for a different app.") }
+    let current_id = bundle_id(bundle)
+    if !current_id.is_empty() && id != current_id { return .Err("The update is for a different app.") }
+    let ver = bundle_version(source)
+    if !expected_version.is_empty() && ver != expected_version { return .Err("The downloaded app version ($ver) did not match $expected_version.") }
     report(done, 40)
     let parent = std.path.parent(bundle) catch { NotFound => return .Err("The running app has no folder.") }
     let staged = "$parent/.${base_name(bundle)}.update"
-    if (try std.sys.Fs.remove_tree(staged)).is_err() { return .Err("Bungur can't write to $parent.") }
+    if exists(staged) && (try std.sys.Fs.remove_tree(staged)).is_err() { return .Err("Bungur can't write to $parent.") }
     let copied = run_tool("/usr/bin/ditto", [source, staged.clone()], "", 300, 1_048_576)
     if !fine(copied) { return .Err("Bungur can't write to $parent: ${said(copied)}") }
     report(done, 80)
+    // Verify bundle integrity without requiring Team ID match (ad-hoc updates accepted in all cases).
     let signed = run_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.clone()], "", 120, 1_048_576)
     if !fine(signed) {
         let _ = try std.sys.Fs.remove_tree(staged)
@@ -284,32 +548,161 @@ fn stage_from(at: str, bundle: str, done: std.sync.Channel<Done>) -> Result<str,
     .Ok(staged)
 }
 
-// Waits for the old app to end, swaps the new one in, puts the old one back if that fails, and opens the result.
-// Arguments: process, bundle, staged copy, backup.
-const SWAP: str = r##"
-while kill -0 "$1" 2>/dev/null; do sleep 0.1; done
-rm -rf "$4"
-if mv "$2" "$4"; then
-    if mv "$3" "$2"; then rm -rf "$4"; else mv "$4" "$2"; fi
-fi
-"${5:-/usr/bin/open}" "$2"
-"##
+/// Stages an AppImage next to `target`, sets executable permissions, and verifies `--version`.
+pub fn stage_appimage(package: str, target: str, expected_version: str, done: std.sync.Channel<Done>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, Waker } {
+    report(done, 10)
+    let parent = std.path.parent(target) catch { NotFound => return .Err("The running AppImage has no folder.") }
+    let staged = "$parent/.${base_name(target)}.update"
+    if exists(staged) && (try std.sys.Fs.remove(staged)).is_err() { return .Err("Bungur can't write to $parent.") }
+    let copied = try std.sys.Fs.copy_file(package, staged)
+    if copied.is_err() {
+        drop_file(staged)
+        return .Err("Bungur can't write to $parent.")
+    }
+    report(done, 50)
+    let perm = run_tool("/bin/chmod", ["0755", "--", staged.clone()], "", 10, 4096)
+    if !fine(perm) {
+        drop_file(staged)
+        return .Err("Couldn't mark the downloaded AppImage as executable.")
+    }
+    report(done, 75)
+    if !expected_version.is_empty() {
+        let check = run_tool(staged, ["--version"], "", 15, 4096)
+        let want = "bungur $expected_version"
+        let ok = check is .Some(r) && r.code == 0i32 && r.out.trim() == want
+        if !ok {
+            drop_file(staged)
+            return .Err("The downloaded AppImage did not report version $expected_version.")
+        }
+    }
+    report(done, 100)
+    .Ok(staged)
+}
 
-/// Starts the helper that swaps `staged` in once process `pid` has ended. `opener` replaces `open` in tests.
-pub fn start_swap(pid: u32, bundle: str, staged: str, opener: str) -> bool needs { std.sys.Process } {
-    let words: Vec<str> = ["/bin/sh", "-c", SWAP, "bungur-update", "$pid", bundle.clone(), staged.clone(), "$staged.previous", opener.clone()]
+fn remove_any(kind: InstallKind, path: str) needs { std.sys.Fs } {
+    if !exists(path) { return }
+    match kind {
+        .MacBundle => { let _ = try std.sys.Fs.remove_tree(path) }
+        _ => { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+/// Atomically swaps `staged` into `target`, keeping a backup at `backup` and rolling back on failure.
+pub fn apply_swap(kind: InstallKind, target: str, staged: str, backup: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !exists(staged) { return .Err("The staged update is missing.") }
+    remove_any(kind, backup)
+    match kind {
+        .MacBundle => {
+            if (try std.sys.Fs.rename(target, backup)).is_err() { return .Err("Couldn't back up the current app.") }
+            if (try std.sys.Fs.rename(staged, target)).is_err() {
+                let _ = try std.sys.Fs.rename(backup, target)
+                return .Err("Couldn't move the new app into place.")
+            }
+            .Ok(())
+        }
+        .AppImage => {
+            if (try std.sys.Fs.copy_file(target, backup)).is_err() { return .Err("Couldn't back up the current AppImage.") }
+            if (try std.sys.Fs.rename(staged, target)).is_err() {
+                drop_file(backup)
+                return .Err("Couldn't replace the AppImage.")
+            }
+            .Ok(())
+        }
+        _ => .Err("Unsupported install type for swap.")
+    }
+}
+
+/// Restores `backup` over `target` if launching the new version failed.
+pub fn rollback_swap(kind: InstallKind, target: str, backup: str) needs { std.sys.Fs } {
+    if !exists(backup) { return }
+    match kind {
+        .MacBundle => {
+            let _ = try std.sys.Fs.remove_tree(target)
+            let _ = try std.sys.Fs.rename(backup, target)
+        }
+        _ => {
+            let _ = try std.sys.Fs.rename(backup, target)
+        }
+    }
+}
+
+fn kind_arg(kind: InstallKind) -> str {
+    match kind { .MacBundle => "mac", .AppImage => "appimage", .Deb => "deb", .Other => "other" }
+}
+
+fn parse_kind_arg(text: str) -> InstallKind {
+    match text { "mac" => .MacBundle, "appimage" => .AppImage, "deb" => .Deb, _ => .Other }
+}
+
+/// Starts a detached helper process (the current bungur binary itself, no shell wrapper) to swap and relaunch.
+pub fn start_swap(pid: u32, kind: InstallKind, target: str, staged: str, opener: str, extra_args: [str]) -> bool needs { std.sys.Process } {
+    let helper = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return false }
+    let words: Vec<str> = [helper, "--finish-update", "$pid", kind_arg(kind), target.clone(), staged.clone(), "$staged.previous"]
+    if !opener.is_empty() { words.push("--opener"); words.push(opener.clone()) }
+    if !extra_args.is_empty() {
+        words.push("--")
+        for a in extra_args { words.push(a.clone()) }
+    }
     start_apart(words, "/")
+}
+
+/// Internal entry point for `bungur --finish-update <pid> <kind> <target> <staged> <backup> [--opener P] [-- args...]`.
+pub fn run_finish_update(args: [str]) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if args.len() < 5 { return 2u8 }
+    let pid = std.num.parse_u64(args[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2u8 }
+    let kind = parse_kind_arg(args[1])
+    let target = args[2].clone()
+    let staged = args[3].clone()
+    let backup = args[4].clone()
+    let opener = ""
+    let extra: Vec<str> = []
+    let i: u64 = 5
+    while i < args.len() {
+        if args[i] == "--opener" && i + 1 < args.len() {
+            opener = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if args[i] == "--" {
+            i += 1
+            while i < args.len() { extra.push(args[i].clone()); i += 1 }
+            break
+        }
+        i += 1
+    }
+    // Wait up to 60 seconds for the old process to exit.
+    let waited: u64 = 0
+    while pid > 0 && waited < 600 {
+        if (try std.sys.Process.kill(pid, 0i32)).is_err() { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+        waited += 1
+    }
+    if apply_swap(kind, target, staged, backup).is_err() { return 1u8 }
+    let launch: Vec<str> = []
+    if !opener.is_empty() {
+        launch.push(opener)
+        launch.push(target.clone())
+        for a in extra { launch.push(a.clone()) }
+    } else if kind == .MacBundle {
+        launch.push("/usr/bin/open")
+        launch.push("-n")
+        launch.push(target.clone())
+        if !extra.is_empty() {
+            launch.push("--args")
+            for a in extra { launch.push(a.clone()) }
+        }
+    } else {
+        launch.push(target.clone())
+        for a in extra { launch.push(a.clone()) }
+    }
+    if !start_apart(launch, "/") {
+        rollback_swap(kind, target, backup)
+        return 1u8
+    }
+    remove_any(kind, backup)
+    0u8
 }
 
 /// Whether an automatic check should run: never when `auto-update` is off, else once a day.
 pub fn check_due(mode: str, last: i64, now: i64) -> bool { mode != "off" && (last <= 0 || last > now || now - last >= 86_400) }
 
-/// `4.3 MB`, as Finder counts.
-pub fn file_size(bytes: u64) -> str {
-    if bytes < 1000 { return "$bytes bytes" }
-    if bytes < 1_000_000 { return "${(bytes + 500) / 1000} KB" }
-    let tenths = (bytes + 50_000) / 100_000
-    if tenths < 10_000 { return "${tenths / 10}.${tenths % 10} MB" }
-    let hundredths = (bytes + 5_000_000) / 10_000_000
-    "${hundredths / 100}.${(hundredths % 100) / 10}${hundredths % 10} GB"
-}

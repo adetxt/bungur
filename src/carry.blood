@@ -88,7 +88,7 @@ fn App.act_window(mut a: App, mut conns: Conns, li: u64, action: Action) needs {
         .Palette => a.open_palette(li)
         .Settings => if !quick { a.open_settings(li) }
         .EditConfig => a.open_settings_file(li)
-        .About => if a.headless || !mac_do("about:$VERSION") { a.lives[li].win.modal = Modal.About }
+        .About => { a.shared.copied_version = false; a.stale = true; a.lives[li].win.modal = Modal.About }
         .CheckUpdates => a.ask_check(li)
         .Worktrees => if !quick { a.open_trees(li) }
         .NewWorktree => if !quick { a.open_tree(li) }
@@ -244,7 +244,13 @@ fn App.open_settings_file(mut a: App, li: u64) needs { std.sys.Fs, std.sys.Proce
 
 /// Looks for an update because the user asked, and says so when that is not possible.
 pub fn App.ask_check(mut a: App, li: u64) {
-    if !a.online { a.tell(li, "Updates are not available", "This copy of Bungur does not use the network."); return }
+    a.shared.copied_version = false
+    a.lives[li].win.modal = Modal.About
+    if !a.online {
+        a.shared.update = .Failed { why: "This copy of Bungur does not use the network." }
+        a.stale = true
+        return
+    }
     a.start_check(false)
 }
 
@@ -266,6 +272,7 @@ pub fn App.apply(mut a: App, mut conns: Conns, li: u64, move msg: Msg) needs { D
         .ForceWindow => a.close_window(mut conns, li)
         .ForceAll => for i in 0..a.lives.len() { if !a.lives[i].closed && !a.lives[i].win.quick { a.close_window(mut conns, i) } }
         .ForceQuit => a.quit = true
+        .ForceRestart => a.do_restart(li)
         .TabToWindow(id) => a.move_out(mut conns, li, id)
         .TabMenu(id) => a.tab_menu(li, id)
         .GroupMenu(id) => a.group_menu(li, id)
@@ -357,17 +364,24 @@ fn App.apply_shared(mut a: App, li: u64, move msg: Msg) needs { Desk } {
             a.refresh_quota(p, false, false)
         }
         .AskQuota { provider, allowed } => a.refresh_quota(provider, allowed, true)
-        .ShowUpdate => if a.shared.update is .UpToDate { .. } { a.shared.update = .Idle; a.stale = true } else { a.lives[li].win.modal = Modal.Update }
-        .InstallUpdate => {
-            a.lives[li].win.modal = .None
-            a.start_update()
+        .ShowUpdate => {
+            a.shared.copied_version = false
+            a.stale = true
+            a.lives[li].win.modal = Modal.About
         }
+        .InstallUpdate => a.start_update()
         .DropUpdate => {
+            if a.shared.update is .Downloading { release, .. } { drop_file(part_path(a.updates_folder(), release)) }
             a.shared.update = .Idle
-            a.lives[li].win.modal = .None
             a.stale = true
         }
         .Restart => a.restart(li)
+        .CopyVersionInfo => {
+            let text = version_info_text(a.shared.build, a.shared.install)
+            let _ = a.lives[li].sh.clipboard_write(text)
+            a.shared.copied_version = true
+            a.stale = true
+        }
         _ => {}
     }
 }
@@ -383,11 +397,29 @@ fn App.open_in(mut a: App, li: u64, app: str) needs { std.sys.Process, std.sys.F
     if open_with(app, folder) is .Some(why) { a.tell(li, "Couldn’t Open Folder", if why.is_empty() { "$folder could not be opened in ${base_name(app)}." } else { why }) }
 }
 
-/// Ends the app and starts the new version in its place.
+/// Ends the app and starts the new version in its place, asking first if any terminal is busy.
 fn App.restart(mut a: App, li: u64) needs { Desk } {
+    if !(a.shared.update is .Ready { .. }) { return }
+    let busy = false
+    for i in 0..a.lives.len() { if !a.lives[i].closed && a.busy_window(i) { busy = true } }
+    if busy {
+        a.ask(li, "Restart to Update?", "At least one terminal still has a running process. Restarting will close it and install the update.", "Restart", "Cancel", Msg.ForceRestart)
+        return
+    }
+    a.do_restart(li)
+}
+
+fn App.do_restart(mut a: App, li: u64) needs { Desk } {
     let .Ready { staged, .. } = a.shared.update else { return }
-    let .Some(bundle) = running_bundle() else { return }
-    if start_swap(std.sys.Process.pid(), bundle, staged, "") { a.quit = true } else { a.tell(li, "The update was not installed", "Bungur could not start the installer.") }
+    if !a.install.can_self_update() || a.install.target.is_empty() { return }
+    let extra: Vec<str> = []
+    if !a.launch_data.is_empty() { extra.push("--data-dir"); extra.push(a.launch_data.clone()) }
+    if !a.launch_config.is_empty() { extra.push("--config"); extra.push(a.launch_config.clone()) }
+    if start_swap(std.sys.Process.pid(), a.install.kind, a.install.target, staged, "", extra) {
+        a.quit = true
+    } else {
+        a.tell(li, "The update was not installed", "The update couldn't be installed, so you still have $VERSION.")
+    }
 }
 
 

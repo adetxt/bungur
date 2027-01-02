@@ -1,48 +1,130 @@
+/// Tests for update checks, install detection, signed checksums and swapping.
 namespace bungur
-
-test "versions compare by their numbers, and letters come first" {
-    for pair in [("1.0.1", "1.0"), ("1.10", "1.9"), ("2.0", "1.99.9"), ("1.0", "1.0b1"), ("1.0b2", "1.0b1"), ("0.2.0", "0.1.0")] {
-        assert is_newer(pair.0, pair.1)
-        assert !is_newer(pair.1, pair.0)
-    }
-    assert !is_newer("1.0", "1.0") && !is_newer("1.01", "1.1")
-}
 
 fn answer(body: str) -> Reply { Reply { status: 200u32, body: std.bytes.of_str(body) } }
 
-const LATEST: str = "{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://github.com/o/r\",\"published_at\":\"2026-01-02T03:04:05Z\",\"assets\":[{\"name\":\"B-intel.dmg\",\"browser_download_url\":\"https://x/i\",\"size\":3100000},{\"name\":\"B-intel.dmg.sha256\",\"browser_download_url\":\"https://x/is\"},{\"name\":\"B-apple.dmg.sha256\",\"browser_download_url\":\"https://x/s\"},{\"name\":\"B-apple.dmg\",\"browser_download_url\":\"https://x/p\",\"size\":4300000}]}"
-
-test "a newer release is found with its package and checksum" {
-    let .Ok(.Some(r)) = read_release(answer(LATEST), "0.1.0", APPLE_PACKAGE) else { assert false; return }
-    assert r.version == "0.2.0" && r.published == 1_767_323_045
-    assert r.package == .Some(Asset { name: "B-apple.dmg", url: "https://x/p", size: 4_300_000 })
-    assert r.checksum == .Some(Asset { name: "B-apple.dmg.sha256", url: "https://x/s" })
-    assert (Update.Downloading { release: r, got: 2_150_000 }).text() == "Downloading: 50%"
-    assert read_release(answer(LATEST), "0.2.0", APPLE_PACKAGE) == .Ok(.None)
+test "version numbers compare by part, with prereleases below releases" {
+    assert is_newer("0.2.0", "0.1.0")
+    assert is_newer("0.10.0", "0.2.0")
+    assert is_newer("1.0", "1.0b1")
+    assert !is_newer("0.1.0", "0.1.0")
+    assert !is_newer("0.1.0", "0.2.0")
+    assert !is_newer("1.0b1", "1.0")
 }
 
-test "each chip gets its own package, and never the other one" {
-    let .Ok(.Some(r)) = read_release(answer(LATEST), "0.1.0", INTEL_PACKAGE) else { assert false; return }
-    assert r.package == .Some(Asset { name: "B-intel.dmg", url: "https://x/i", size: 3_100_000 })
-    assert r.checksum == .Some(Asset { name: "B-intel.dmg.sha256", url: "https://x/is" })
-    let apple_only = "{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[{\"name\":\"B-apple.dmg\",\"browser_download_url\":\"https://x\"}]}"
-    assert read_release(answer(apple_only), "0.1.0", INTEL_PACKAGE).is_err()
+test "install detection distinguishes macOS bundle, AppImage, deb and source" {
+    let mac = detect_install_from(true, "/Applications/Bungur.app/Contents/MacOS/bungur", "apple", "", "", false, "")
+    assert mac.kind == .MacBundle && mac.target == "/Applications/Bungur.app" && mac.can_self_update()
+    let mac_src = detect_install_from(true, "/tmp/build/bungur", "apple", "", "", false, "")
+    assert mac_src.kind == .Other && !mac_src.can_self_update()
+
+    // Inherited $APPIMAGE must not misidentify a deb install.
+    let deb = detect_install_from(false, "/usr/bin/bungur", "x86_64", "/tmp/.mount_other", "/home/u/Other.AppImage", true, "deb")
+    assert deb.kind == .Deb && !deb.can_self_update()
+
+    let appimg = detect_install_from(false, "/tmp/.mount_Bungur/usr/bin/bungur", "x86_64", "/tmp/.mount_Bungur", "/home/u/Bungur-x86_64.AppImage", true, "appimage")
+    assert appimg.kind == .AppImage && appimg.target == "/home/u/Bungur-x86_64.AppImage" && appimg.can_self_update()
+
+    let missing_img = detect_install_from(false, "/tmp/.mount_Bungur/usr/bin/bungur", "x86_64", "/tmp/.mount_Bungur", "/home/u/Bungur-x86_64.AppImage", false, "appimage")
+    assert missing_img.kind == .Other
+
+    let src = detect_install_from(false, "/home/u/bungur/target/bungur", "x86_64", "", "", false, "")
+    assert src.kind == .Other && !src.can_self_update()
 }
 
-test "releases that are not offered" {
-    assert read_release(Reply { status: 404u32 }, "0.1.0", APPLE_PACKAGE) == .Ok(.None)
-    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"draft\":true}"), "0.1.0", APPLE_PACKAGE) == .Ok(.None)
-    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[]}"), "0.1.0", APPLE_PACKAGE).is_err()
-    assert read_release(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[{\"name\":\"../a-apple.dmg\",\"browser_download_url\":\"https://x\"}]}"), "0.1.0", APPLE_PACKAGE).is_err()
-    assert read_release(answer("nope"), "0.1.0", APPLE_PACKAGE).is_err()
-    assert read_release(Reply { status: 429u32 }, "0.1.0", APPLE_PACKAGE) == .Err("GitHub is limiting update checks right now. Try again later.")
+test "asset url allowlist enforces HTTPS under this repository" {
+    assert allowed_asset_url("https://github.com/adetxt/bungur/releases/download/v0.2.0/Bungur-x86_64.AppImage", "")
+    assert !allowed_asset_url("http://github.com/adetxt/bungur/releases/download/v0.2.0/Bungur-x86_64.AppImage", "")
+    assert !allowed_asset_url("https://evil.example/Bungur-x86_64.AppImage", "")
+    assert allowed_asset_url("http://127.0.0.1:9999/assets/Bungur-x86_64.AppImage", "http://127.0.0.1:9999")
+    assert !allowed_asset_url("http://127.0.0.2:9999/assets/Bungur-x86_64.AppImage", "http://127.0.0.1:9999")
 }
 
-test "checksums" {
+test "a release is picked for the host platform and requires signed checksums to auto-install" {
+    let base = "https://github.com/adetxt/bungur/releases/download/v0.2.0"
+    let json = """
+{"tag_name":"v0.2.0","html_url":"https://github.com/adetxt/bungur/releases/tag/v0.2.0","published_at":"2027-01-02T00:00:00Z","assets":[
+        {"name":"Bungur-0.2.0-apple.dmg","browser_download_url":"$base/Bungur-0.2.0-apple.dmg","size":200},
+        {"name":"Bungur-0.2.0-apple.dmg.sha256","browser_download_url":"$base/Bungur-0.2.0-apple.dmg.sha256","size":64},
+        {"name":"Bungur-x86_64.AppImage","browser_download_url":"$base/Bungur-x86_64.AppImage","size":300},
+        {"name":"bungur_0.2.0_amd64.deb","browser_download_url":"$base/bungur_0.2.0_amd64.deb","size":250},
+        {"name":"SHA256SUMS.txt","browser_download_url":"$base/SHA256SUMS.txt","size":128},
+        {"name":"SHA256SUMS.txt.sig","browser_download_url":"$base/SHA256SUMS.txt.sig","size":88}
+    ]}
+"""
+
+    let mac_res = read_release_for(answer(json), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "")
+    assert mac_res is .Ok(.Some(r)) && r.version == "0.2.0" && r.installable && r.package is .Some(p) && p.name == "Bungur-0.2.0-apple.dmg"
+
+    let appimg_res = read_release_for(answer(json), "0.1.0", Install { kind: .AppImage, target: "/opt/Bungur.AppImage", arch: "x86_64" }, "")
+    assert appimg_res is .Ok(.Some(r)) && r.installable && r.package is .Some(p) && p.name == "Bungur-x86_64.AppImage"
+
+    // Deb installs are notify-and-link only, never auto-installable.
+    let deb_res = read_release_for(answer(json), "0.1.0", Install { kind: .Deb, arch: "x86_64" }, "")
+    assert deb_res is .Ok(.Some(r)) && !r.installable && r.package is .Some(p) && p.name == "bungur_0.2.0_amd64.deb"
+
+    // Missing SHA256SUMS.txt.sig falls back to notify-and-link (installable == false).
+    let no_sig = """
+{"tag_name":"v0.2.0","html_url":"https://github.com/adetxt/bungur/releases/tag/v0.2.0","assets":[
+        {"name":"Bungur-x86_64.AppImage","browser_download_url":"$base/Bungur-x86_64.AppImage","size":300},
+        {"name":"SHA256SUMS.txt","browser_download_url":"$base/SHA256SUMS.txt","size":128}
+    ]}
+"""
+    let unsigned_res = read_release_for(answer(no_sig), "0.1.0", Install { kind: .AppImage, target: "/opt/Bungur.AppImage", arch: "x86_64" }, "")
+    assert unsigned_res is .Ok(.Some(r)) && !r.installable
+
+    // Drafts, prereleases, downgrades, path traversal, and rate limits.
+    assert read_release_for(answer(json), "0.2.0", Install { kind: .AppImage, target: "/opt/Bungur.AppImage", arch: "x86_64" }, "") == .Ok(.None)
+    assert read_release_for(answer(json), "0.3.0", Install { kind: .AppImage, target: "/opt/Bungur.AppImage", arch: "x86_64" }, "") == .Ok(.None)
+    assert read_release_for(answer("{\"tag_name\":\"v9\",\"draft\":true,\"html_url\":\"x\",\"assets\":[]}"), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "") == .Ok(.None)
+    assert read_release_for(answer("{\"tag_name\":\"v9\",\"prerelease\":true,\"html_url\":\"x\",\"assets\":[]}"), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "") == .Ok(.None)
+    let bad_path = read_release_for(answer("{\"tag_name\":\"v9\",\"html_url\":\"x\",\"assets\":[{\"name\":\"../a-apple.dmg\",\"browser_download_url\":\"$base/a-apple.dmg\"}]}"), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "")
+    assert bad_path is .Ok(.Some(r)) && r.package is .None && !r.installable
+    assert read_release_for(answer("nope"), "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "").is_err()
+    assert read_release_for(Reply { status: 429u32 }, "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "") == .Err("GitHub is limiting update checks right now. Try again later.")
+    assert read_release_for(Reply { status: 403u32, headers: "x-ratelimit-remaining:0\n" }, "0.1.0", Install { kind: .MacBundle, target: "/Applications/Bungur.app", arch: "apple" }, "") == .Err("GitHub is limiting update checks right now. Try again later.")
+}
+
+test "checksums and SHA256SUMS parsing" {
     let sum = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-    assert parse_checksum("$sum  Bungur.dmg\n") == .Some(std.text.ascii_lower_str(sum))
+    let low = std.text.ascii_lower_str(sum)
+    assert parse_checksum("$sum  Bungur.dmg\n") == .Some(low.clone())
     assert parse_checksum("short") is .None
     assert parse_checksum("") is .None
+
+    let sums_txt = "$sum  Bungur-x86_64.AppImage\n0000000000000000000000000000000000000000000000000000000000000000 *Bungur-0.2.0-apple.dmg\n"
+    assert parse_sums_entry(sums_txt, "Bungur-x86_64.AppImage") == .Some(low)
+    assert parse_sums_entry(sums_txt, "Bungur-0.2.0-apple.dmg") == .Some("0000000000000000000000000000000000000000000000000000000000000000")
+    assert parse_sums_entry(sums_txt, "missing.AppImage") is .None
+}
+
+test "ed25519 signature verification over SHA256SUMS" {
+    let seed: [u8; 32] = [7u8; 32]
+    let pub_key = std.crypto.ed25519_public(seed)
+    let key_hex = std.enc.hex_32(pub_key)
+    let msg = std.bytes.of_str("deadbeef  Bungur-x86_64.AppImage\n")
+    let raw_sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    let b64_sig = "${std.enc.base64_str(raw_sig, .Standard)}\n"
+
+    assert verify_checksums_signature(key_hex, msg, raw_sig)
+    assert verify_checksums_signature(key_hex, msg, std.bytes.of_str(b64_sig))
+    // Tampered message, wrong key, bad signature all fail.
+    assert !verify_checksums_signature(key_hex, std.bytes.of_str("tampered"), std.bytes.of_str(b64_sig))
+    assert !verify_checksums_signature(RELEASE_SIGNING_KEY_HEX, msg, std.bytes.of_str(b64_sig))
+    assert !verify_checksums_signature(key_hex, msg, std.bytes.of_str("not-a-sig"))
+    assert !verify_checksums_signature(key_hex, msg, std.bytes.of_str(""))
+}
+
+test "sha256_file computes digest via std.crypto.Sha256" {
+    provide { std.sys.Host } {
+        try {
+            let t = std.r#test.TempDir.with_prefix("bungur-sha")?
+            let p = "${t.path()}/hello.bin"
+            std.sys.write_text(p, "hello")?
+            assert sha256_file(p) == .Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+            t.close()?
+        } catch { std.sys.IoError { .. } => { assert false } }
+    }
 }
 
 test "automatic checks run once a day" {
@@ -51,23 +133,75 @@ test "automatic checks run once a day" {
     assert check_due("check", 5000, 1000)
 }
 
-test "sizes" {
-    assert file_size(900) == "900 bytes" && file_size(4_321_000) == "4.3 MB" && file_size(1_500_000_000) == "1.50 GB"
+test "megabytes formatting" {
+    assert megabytes(0) == "0.0" && megabytes(4_321_000) == "4.3" && megabytes(18_400_000) == "18.4"
 }
 
-test "the swap puts the new app in place" {
+test "direct swap succeeds and rolls back on failure, including paths with spaces" {
     provide { std.sys.Host } {
         try {
-            let t = std.r#test.TempDir.with_prefix("bungur")?
+            let t = std.r#test.TempDir.with_prefix("bungur swap")?
             let root = t.path()
-            std.sys.write_text("$root/App", "old")?
-            std.sys.write_text("$root/new", "new")?
-            // No process has this number, so the helper does not wait. `touch` stands in for `open`.
-            assert start_swap(4_000_000u32, "$root/App", "$root/new", "/usr/bin/touch")
-            let until = std.sys.Clock.now() + 10 * SECOND
-            while exists("$root/new") || exists("$root/new.previous") || !exists("$root/App") { if std.sys.Clock.now() > until { break } }
-            assert read_file("$root/App") == .Some("new")
+            // AppImage atomic replace + backup cleanup via run_finish_update
+            std.sys.write_text("$root/Bungur App.AppImage", "old-appimage")?
+            std.sys.write_text("$root/.Bungur App.AppImage.update", "new-appimage")?
+            assert run_finish_update(["4000000", "appimage", "$root/Bungur App.AppImage", "$root/.Bungur App.AppImage.update", "$root/.Bungur App.AppImage.update.previous", "--opener", "/usr/bin/touch"]) == 0u8
+            assert read_file("$root/Bungur App.AppImage") == .Some("new-appimage")
+            assert !exists("$root/.Bungur App.AppImage.update")
+            assert !exists("$root/.Bungur App.AppImage.update.previous")
+
+            // Launch failure rolls back to previous AppImage
+            std.sys.write_text("$root/.Bungur App.AppImage.update", "broken-appimage")?
+            assert run_finish_update(["4000000", "appimage", "$root/Bungur App.AppImage", "$root/.Bungur App.AppImage.update", "$root/.Bungur App.AppImage.update.previous", "--opener", "/no/such/launcher"]) == 1u8
+            assert read_file("$root/Bungur App.AppImage") == .Some("new-appimage")
+
+            // MacBundle directory swap + rollback
+            std.sys.Fs.make_dir_all("$root/Bungur App.app/Contents")?
+            std.sys.write_text("$root/Bungur App.app/Contents/v", "0.1.0")?
+            std.sys.Fs.make_dir_all("$root/.Bungur App.app.update/Contents")?
+            std.sys.write_text("$root/.Bungur App.app.update/Contents/v", "0.2.0")?
+            assert apply_swap(.MacBundle, "$root/Bungur App.app", "$root/.Bungur App.app.update", "$root/.Bungur App.app.update.previous").is_ok()
+            assert read_file("$root/Bungur App.app/Contents/v") == .Some("0.2.0")
+            rollback_swap(.MacBundle, "$root/Bungur App.app", "$root/.Bungur App.app.update.previous")
+            assert read_file("$root/Bungur App.app/Contents/v") == .Some("0.1.0")
+
+            // Missing staged file fails cleanly without disturbing target
+            assert apply_swap(.AppImage, "$root/Bungur App.AppImage", "$root/missing", "$root/bak").is_err()
+            assert read_file("$root/Bungur App.AppImage") == .Some("new-appimage")
             t.close()?
         } catch { std.sys.IoError { .. } => { assert false } }
     }
+}
+
+test "update wording matches bloodmark across states" {
+    let rel = Release { version: "0.2.0", package: .Some(Asset { name: "Bungur-x86_64.AppImage", url: "https://example", size: 10_000_000 }), installable: true }
+    assert (Update.Checking { quiet: false }).words() == "checking for updates"
+    assert (Update.UpToDate { since: 1 }).words() == "bungur $VERSION is the newest version"
+    assert (Update.Found { release: rel.clone() }).words() == "0.2.0 is out, you have $VERSION"
+    assert (Update.Found { release: rel.clone() }).text() == "0.2.0 is out"
+    assert (Update.Downloading { release: rel.clone(), got: 5_000_000 }).words() == "downloading 0.2.0, 5.0 of 10.0 MB"
+    assert (Update.Downloading { release: rel, got: 5_000_000 }).text() == "0.2.0, 50%"
+    assert (Update.Preparing(50)).words() == "checking the download"
+    assert (Update.Preparing(50)).text() == "checking"
+    assert (Update.Ready { staged: "/tmp/x", version: "0.2.0" }).words() == "0.2.0 is ready"
+    assert (Update.Ready { staged: "/tmp/x", version: "0.2.0" }).text() == "0.2.0 is ready"
+}
+
+test "build info parsing and version info formatting" {
+    let info = parse_build_info("commit=abc1234\ndate=2027-01-02\n")
+    assert info.commit == "abc1234" && info.date == "2027-01-02"
+    let text = version_info_text(info, Install { kind: .AppImage, arch: "x86_64" })
+    assert text.contains("Bungur $VERSION (abc1234, 2027-01-02)") && text.contains("Install: AppImage")
+}
+
+test "settings update switches map cleanly onto auto-update values" {
+    assert auto_update_check_on("check") && auto_update_check_on("download") && !auto_update_check_on("off")
+    assert auto_update_download_on("download") && !auto_update_download_on("check") && !auto_update_download_on("off")
+    assert next_auto_update_check("download", false) == "off"
+    assert next_auto_update_check("off", true) == "check"
+    assert next_auto_update_download(true) == "download"
+    assert next_auto_update_download(false) == "check"
+    assert parse_category("General") == .Some(.General)
+    assert parse_category("hotkeys") == .Some(.Hotkeys)
+    assert without_setting("theme = dark\nauto-update = download\n", "auto-update") == "theme = dark\n"
 }

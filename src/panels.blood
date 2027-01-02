@@ -70,94 +70,90 @@ fn draw_allowance(w: Win, l: Look, name: str, a: Allowance, mut v: ui.View<Msg>)
     }
 }
 
-// Updates
+// About & Updates
 
-fn fact(l: Look, name: str, value: str, mut v: ui.View<Msg>) {
-    v.row(name, ui.Box { w: .Fill, h: pt(14.0), gap: 6.0, align: .Center }) { mut v =>
-        v.text_box("name", name, pt(60.0), pt(13.0), v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), text_trim: .Cap }))
-        v.text("value", value, words(mut v, l.ink, 11.0, ui.FACE_REGULAR))
-    }
+fn about_version_line(build: BuildInfo) -> str {
+    let out = "version $VERSION"
+    if !build.commit.is_empty() { out.push(" · ${build.commit}") }
+    if !build.date.is_empty() { out.push(" · ${build.date}") }
+    out
 }
-
-fn draw_update(w: Win, l: Look, mut v: ui.View<Msg>) {
-    pop_up(l, w.w - POP_W - 8.0, w.h - 38.0, w, mut v) { mut v =>
-        let info = prose(mut v, l.quiet, 11.0)
-        match w.shared.update {
-            .Idle | .Ready { .. } => {}
-            .Checking { .. } => {
-                v.row("busy", ui.Box { w: .Fill, h: pt(16.0), gap: 10.0, align: .Center }) { mut v =>
-                    spinner("spin", 14.0, l.ink, mut v)
-                    v.text("text", "Checking for updates…", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
-                }
-                ending(l, "Cancel", .Small, Msg.DropUpdate, mut v)
-            }
-            .Found { release } => {
-                heading(l, "title", "Update Available", mut v)
-                v.col("facts", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    fact(l, "Version:", release.version, mut v)
-                    if release.package is .Some(p) && p.size > 0 { fact(l, "Size:", file_size(p.size), mut v) }
-                    if release.published > 0 { fact(l, "Released:", short_date(release.published + w.shared.zone), mut v) }
-                }
-                v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), gap: 8.0, align: .Center }) { mut v =>
-                    push_button(l, "Skip", .Small, true, Msg.DropUpdate, mut v)
-                    push_button(l, "Later", .Small, true, Msg.DropUpdate, mut v)
-                    v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
-                    push_button(l, "Install and Relaunch", .SmallStrong, true, Msg.InstallUpdate, mut v)
-                }
-                if !release.page.is_empty() { link(l, "notes", "View Release Notes", Msg.OpenUrl(release.page.clone()), mut v) }
-            }
-            .Downloading { release, got } => {
-                heading(l, "title", "Downloading Update", mut v)
-                if release.fraction(got) is .Some(f) {
-                    bar(l, "bar", f, POP_W - 32.0, mut v)
-                    v.text("share", "${percent(f)}%", info)
-                } else { spinner("spin", 14.0, l.ink, mut v) }
-                ending(l, "Cancel", .Small, Msg.DropUpdate, mut v)
-            }
-            .Preparing(share) => {
-                heading(l, "title", "Preparing Update", mut v)
-                bar(l, "bar", share.to_f64() / 100.0, POP_W - 32.0, mut v)
-                v.text("share", "$share%", info)
-            }
-            .UpToDate { .. } => {
-                heading(l, "title", "No Updates Found", mut v)
-                v.text("detail", "You're already running the latest version.", info)
-                ending(l, "OK", .SmallStrong, Msg.DropUpdate, mut v)
-            }
-            .Failed { why } => {
-                heading(l, "title", "Update Failed", mut v)
-                v.text("detail", why, info)
-                v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-                    push_button(l, "OK", .Small, true, Msg.DropUpdate, mut v)
-                    push_button(l, "Retry", .SmallStrong, true, Msg.Do(.CheckUpdates), mut v)
-                }
-            }
-        }
-    }
-}
-
-fn ending(l: Look, label: str, kind: Push, move msg: Msg, mut v: ui.View<Msg>) {
-    v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), align: .Center, justify: .End }) { mut v => push_button(l, label, kind, true, move msg, mut v) }
-}
-
-// About
 
 fn draw_about(w: Win, l: Look, mut v: ui.View<Msg>) {
-    v.stack("place", at(std.num.max((w.w - 320.0) / 2.0, 0.0), std.num.max((w.h - 372.0) / 2.0, 0.0))) { mut v =>
-        v.col("about", ui.Box { w: pt(320.0), h: .Hug, gap: 14.0, align: .Center, style: panel(mut v, l), pad: ui.Insets { left: 32.0, top: 36.0, right: 32.0, bottom: 32.0 } }) { mut v =>
+    let width: f32 = 460.0
+    let bar_w: f32 = 320.0
+    let u = w.shared.update
+    let status = if w.shared.copied_version && u is .Idle { "version info copied" } else { u.words() }
+    let status_color = if u is .Failed { .. } { l.red } else if u is .Idle || u is .UpToDate { .. } || u is .Checking { .. } { l.quiet } else { l.ink }
+    let home = "https://github.com/$RELEASES"
+    v.stack("place", at(std.num.max((w.w - width) / 2.0, 0.0), std.num.max((w.h - 360.0) / 2.0, 0.0))) { mut v =>
+        v.col("about", ui.Box { w: pt(width), h: .Hug, gap: 12.0, align: .Center, style: panel(mut v, l), pad: ui.Insets { left: 28.0, top: 28.0, right: 28.0, bottom: 24.0 } }) { mut v =>
             hold(mut v)
-            if w.picture("app") is .Some(id) { v.image("icon", ui.Size { w: 128.0, h: 128.0 }, id) }
-            v.text("name", "Bungur", words(mut v, l.ink, 22.0, ui.FACE_BOLD))
-            v.row("version", ui.Box { w: .Fill, h: pt(30.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
-                v.text("label", "Version", words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
-                v.row("value", ui.Box { w: .Hug, h: pt(16.0), align: .Center }) { mut v =>
-                    v.on_click(Msg.OpenUrl("https://github.com/$RELEASES/releases/tag/v$VERSION"))
-                    v.text("text", VERSION, words(mut v, l.quiet, 11.0, ui.FACE_MONO))
+            if w.picture("app") is .Some(id) { v.image("icon", ui.Size { w: 72.0, h: 72.0 }, id) }
+            v.text("name", "BUNGUR", words(mut v, l.ink, 26.0, ui.FACE_BOLD))
+            v.text("version", about_version_line(w.shared.build), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+            v.row("found", ui.Box { w: .Fill, h: pt(18.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("t", middle(status, 64), words(mut v, status_color, 12.0, ui.FACE_REGULAR))
+            }
+            // Fixed height slot for progress bar so buttons never shift.
+            v.row("bar", ui.Box { w: pt(bar_w), h: pt(8.0), align: .Center, justify: .Center }) { mut v =>
+                match u {
+                    .Downloading { release, got } => {
+                        let frac = release.fraction(got) ?? 0.0
+                        bar(l, "prog", frac, bar_w, mut v)
+                    }
+                    .Preparing(_) => bar(l, "prog", 1.0, bar_w, mut v)
+                    _ => v.rect("spacer", ui.Box.fixed(1.0, 1.0))
                 }
             }
-            v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
-                push_button(l, "Docs", .Plain, true, Msg.OpenUrl("https://github.com/$RELEASES#readme"), mut v)
-                push_button(l, "GitHub", .Plain, true, Msg.OpenUrl("https://github.com/$RELEASES"), mut v)
+            v.row("acts", ui.Box { w: .Hug, h: pt(26.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                match u {
+                    .Downloading { release, .. } => {
+                        push_button(l, "cancel", .Plain, true, Msg.DropUpdate, mut v)
+                        if !release.page.is_empty() { push_button(l, "release page", .Plain, true, Msg.OpenUrl(release.page.clone()), mut v) }
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Preparing(_) => {
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Ready { .. } => {
+                        push_button(l, "restart to update", .Strong, true, Msg.Restart, mut v)
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Found { release } => {
+                        let page = if release.page.is_empty() { "$home/releases/latest" } else { release.page.clone() }
+                        if release.installable {
+                            push_button(l, "download", .Strong, true, Msg.InstallUpdate, mut v)
+                            push_button(l, "release page", .Plain, true, Msg.OpenUrl(page), mut v)
+                        } else {
+                            push_button(l, "release page", .Strong, true, Msg.OpenUrl(page), mut v)
+                            if w.shared.install.kind == .Deb && release.package is .Some(p) {
+                                push_button(l, "download .deb", .Plain, true, Msg.OpenUrl(p.url.clone()), mut v)
+                            }
+                        }
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Failed { .. } => {
+                        push_button(l, "try again", .Strong, true, Msg.Do(.CheckUpdates), mut v)
+                        push_button(l, "website", .Plain, true, Msg.OpenUrl(home.clone()), mut v)
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Idle | .UpToDate { .. } | .Checking { .. } => {
+                        push_button(l, "check for updates", .Plain, !(u is .Checking { .. }), Msg.Do(.CheckUpdates), mut v)
+                        push_button(l, "website", .Plain, true, Msg.OpenUrl(home.clone()), mut v)
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                }
+            }
+            v.row("links", ui.Box { w: .Hug, h: pt(18.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                link(l, "docs", "docs", Msg.OpenUrl("$home#readme"), mut v)
+                v.text("d1", "·", words(mut v, l.quiet, 11.0, ui.FACE_REGULAR))
+                link(l, "github", "GitHub", Msg.OpenUrl(home.clone()), mut v)
+                v.text("d2", "·", words(mut v, l.quiet, 11.0, ui.FACE_REGULAR))
+                link(l, "license", "license and credits", Msg.OpenUrl("$home/blob/main/assets/THEMES-LICENSE.txt"), mut v)
+            }
+            v.row("copy", ui.Box { w: .Hug, h: pt(22.0), align: .Center, justify: .Center }) { mut v =>
+                push_button(l, if w.shared.copied_version { "copied version info" } else { "copy version info" }, .Small, true, Msg.CopyVersionInfo, mut v)
             }
         }
     }
@@ -303,114 +299,236 @@ fn draw_repo(l: Look, t: Trees, i: u64, mut v: ui.View<Msg>) {
 
 // Settings
 
+fn settings_tab(l: Look, c: Category, chosen: bool, wide: bool, mut v: ui.View<Msg>) {
+    let skin = v.style(ui.Style { bg: if chosen { .Some(l.chosen) } else { .None }, hover_bg: .Some(l.chosen), radius: 4.0 })
+    let box = if wide { ui.Box { w: .Fill, h: pt(30.0), align: .Center, style: skin, pad: ui.Insets.xy(10.0, 0.0) } } else { ui.Box { w: .Hug, h: pt(28.0), align: .Center, style: skin, pad: ui.Insets.xy(10.0, 0.0) } }
+    v.row("tab:${c.title()}", box) { mut v =>
+        v.on_click(Msg.Settings(.Show(c)))
+        v.describe_click_label(c.title())
+        v.text("text", c.title(), words(mut v, if chosen { l.ink } else { l.quiet }, 13.0, if chosen { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
+    }
+}
+
+fn seg_choice(l: Look, key: str, label: str, active: bool, enabled: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let bg: Option<ui.Color> = if active { .Some(l.chosen) } else { .Some(tint(l, 0.05)) }
+    let fg = if !enabled { l.quiet } else if active { l.ink } else { l.quiet }
+    let skin = v.style(ui.Style { bg, hover_bg: if enabled { .Some(l.chosen) } else { bg }, border_w: 1.0, border: .Some(if active && enabled { l.accent } else { l.line }), radius: 4.0 })
+    v.row(key, ui.Box { w: .Hug, h: pt(26.0), align: .Center, justify: .Center, style: skin, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        v.describe_click_label(label)
+        v.text("t", label, words(mut v, fg, 12.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
+    }
+}
+
+fn undo_button(l: Look, key: str, show: bool, mut v: ui.View<Msg>) {
+    v.row("undo_slot", ui.Box { w: pt(26.0), h: pt(26.0), align: .Center, justify: .Center }) { mut v =>
+        if show {
+            let skin = v.style(ui.Style { hover_bg: .Some(l.chosen), radius: 4.0 })
+            v.row("undo", ui.Box { w: pt(24.0), h: pt(24.0), align: .Center, justify: .Center, style: skin }) { mut v =>
+                v.on_click(Msg.Settings(.Choose { key: key.clone(), value: .None }))
+                v.describe_click_label("Reset $key to default")
+                v.text("t", "↺", words(mut v, l.quiet, 13.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+fn setting_row(l: Look, key: str, title: str, detail: str, changed: bool, mut v: ui.View<Msg>, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 56.0, gap: 16.0, align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("title", title, words(mut v, l.ink, 13.5, ui.FACE_REGULAR))
+            v.text("detail", detail, prose(mut v, l.quiet, 11.5))
+        }
+        v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            undo_button(l, key, changed, mut v)
+            control(mut v)
+        }
+    }
+}
+
 fn draw_page(w: Win, l: Look, p: Page, mut v: ui.View<Msg>) {
-    let side = v.style(ui.Style { bg: .Some(l.panel) })
+    let page = v.style(ui.Style { bg: .Some(l.bg) })
+    let side = v.style(ui.Style { bg: .Some(l.side) })
     let rule = v.style(ui.Style { bg: .Some(l.line) })
-    v.col("page", ui.Box.fill()) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: pt(TITLE_H), align: .Center, style: side, pad: ui.Insets { left: if w.top() > 0.0 { 78.0 } else { 8.0 } } }) { mut v =>
-            let skin = v.style(ui.Style { hover_bg: .Some(l.chosen), radius: 6.0 })
-            v.row("back", ui.Box { w: .Hug, h: pt(24.0), gap: 6.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+    let wide = w.w >= 760.0
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+        hold(mut v)
+        v.row("top", ui.Box { w: .Fill, h: pt(48.0), align: .Center, style: if wide { side } else { page }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            let back = v.style(ui.Style { hover_bg: .Some(l.chosen), radius: 5.0 })
+            v.row("back", ui.Box { w: .Hug, h: pt(26.0), gap: 6.0, align: .Center, style: back, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                 v.on_click(Msg.Settings(.Back))
                 v.describe_click_label("Back")
                 sym(mut v, "icon", "arrow.left", 14.0, 11.0, 1u8, .Color { color: l.ink })
                 v.text("text", "Back", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
             }
         }
-        v.row("body", ui.Box.fill()) { mut v =>
-            v.col("side", ui.Box { w: pt(220.0), h: .Fill, gap: 4.0, style: side, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 24.0 } }) { mut v =>
-                section(l, p, "Appearance", [.Appearance, .Font, .Cursor], mut v)
-                section(l, p, "Terminal", [.Behavior, .Keyboard], mut v)
-                section(l, p, "Workspace", [.Window, .Worktrees], mut v)
-                section(l, p, "Application", [.Updates], mut v)
+        if wide {
+            v.row("body", ui.Box.fill()) { mut v =>
+                v.col("side", ui.Box { w: pt(176.0), h: .Fill, gap: 4.0, style: side, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 24.0 } }) { mut v =>
+                    for c in ALL_CATEGORIES { settings_tab(l, c, c == p.category, true, mut v) }
+                }
+                v.rect("edge", ui.Box { w: pt(1.0), h: .Fill, style: rule })
+                draw_settings_main(w, l, p, rule, mut v)
             }
-            v.rect("edge", ui.Box { w: pt(1.0), h: .Fill, style: rule })
-            v.col("main", ui.Box.fill()) { mut v =>
-                v.scroll("form", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(32.0) }) { mut v =>
-                    v.text("title", p.category.title(), words(mut v, l.ink, 24.0, ui.FACE_REGULAR))
-                    v.rect("gap", ui.Box.fixed(1.0, 14.0))
-                    v.text("detail", p.category.detail(), prose(mut v, l.quiet, 13.0))
-                    v.rect("gap2", ui.Box.fixed(1.0, 20.0))
-                    v.col("rows", ui.Box { w: .Fill, h: .Hug, max_w: 840.0 }) { mut v =>
-                        let fields = p.fields()
-                        for i in 0..fields.len() {
-                            if i > 0 { v.row_at("rule", i, ui.Box { w: .Fill, h: pt(1.0) }) { mut v => v.rect("ink", ui.Box { w: .Fill, h: pt(1.0), style: rule }) } }
-                            draw_field(w, l, p, fields[i], mut v)
-                        }
-                    }
+        } else {
+            v.col("body", ui.Box.fill()) { mut v =>
+                v.row("tabs", ui.Box { w: .Fill, h: pt(38.0), gap: 4.0, align: .Center, style: side, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    for c in ALL_CATEGORIES { settings_tab(l, c, c == p.category, false, mut v) }
                 }
-                v.rect("line", ui.Box { w: .Fill, h: pt(1.0), style: rule })
-                v.col("end", ui.Box { w: .Fill, h: .Hug, max_w: 904.0, gap: 8.0, pad: ui.Insets.xy(32.0, 16.0) }) { mut v =>
-                    v.row("file", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("path", middle(p.path, 56), words(mut v, l.quiet, 13.0, ui.FACE_REGULAR))
-                        push_button(l, "Open Config File…", .Plain, true, Msg.Settings(.OpenFile), mut v)
-                    }
-                    if !p.problem.is_empty() { v.text("problem", p.problem, prose(mut v, l.red, 13.0)) }
-                    v.text("note", "Other options can be set in the config file. Some changes apply only to new windows.", prose(mut v, l.quiet, 10.0))
-                }
+                v.rect("edge", ui.Box { w: .Fill, h: pt(1.0), style: rule })
+                draw_settings_main(w, l, p, rule, mut v)
             }
         }
     }
     if !p.open.is_empty() { draw_choices(w, l, p, mut v) }
 }
 
-fn section(l: Look, p: Page, name: str, all: [Category], mut v: ui.View<Msg>) {
-    v.row(name, ui.Box { w: .Fill, h: pt(44.0), align: .End, pad: ui.Insets { left: 8.0, bottom: 6.0 } }) { mut v => v.text("text", name, words(mut v, l.quiet, 12.0, ui.FACE_REGULAR)) }
-    for c in all {
-        let chosen = c == p.category
-        let skin = v.style(ui.Style { bg: if chosen { .Some(l.chosen) } else { .None }, hover_bg: .Some(l.chosen), radius: 6.0 })
-        v.row("category:${c.title()}", ui.Box { w: .Fill, h: pt(32.0), gap: 8.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-            v.on_click(Msg.Settings(.Show(c)))
-            v.describe_click_label(c.title())
-            sym(mut v, "icon", c.symbol(), 16.0, 12.0, 0u8, .Color { color: if chosen { l.spot } else { l.quiet } })
-            v.text("text", c.title(), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+fn draw_settings_main(w: Win, l: Look, p: Page, rule: ui.StyleId, mut v: ui.View<Msg>) {
+    v.col("main", ui.Box.fill()) { mut v =>
+        v.scroll("form", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(28.0, 20.0) }) { mut v =>
+            v.col("rows", ui.Box { w: .Fill, h: .Hug, max_w: 760.0 }) { mut v =>
+                let fields = p.fields()
+                for i in 0..fields.len() {
+                    if i > 0 { v.row_at("rule", i, ui.Box { w: .Fill, h: pt(1.0) }) { mut v => v.rect("ink", ui.Box { w: .Fill, h: pt(1.0), style: rule }) } }
+                    draw_field(w, l, p, fields[i], mut v)
+                }
+            }
         }
-    }
-}
-
-fn form_row(l: Look, key: str, title: str, detail: str, mut v: ui.View<Msg>, control: |mut ui.View<Msg>| -> ()) {
-    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 88.0, gap: 24.0, align: .Center, pad: ui.Insets.xy(0.0, 22.0) }) { mut v =>
-        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-            v.text("title", title, words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
-            v.text("detail", detail, prose(mut v, l.quiet, 13.0))
+        v.rect("line", ui.Box { w: .Fill, h: pt(1.0), style: rule })
+        v.col("end", ui.Box { w: .Fill, h: .Hug, max_w: 816.0, gap: 6.0, pad: ui.Insets.xy(28.0, 12.0) }) { mut v =>
+            v.text("note", "these are saved in Bungur's config. your Ghostty settings are never changed.", prose(mut v, l.quiet, 11.5))
+            v.row("file", ui.Box { w: .Fill, h: pt(24.0), gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("path", middle(p.path, 56), words(mut v, l.quiet, 12.0, ui.FACE_MONO))
+                push_button(l, "Open Config File…", .Plain, true, Msg.Settings(.OpenFile), mut v)
+            }
+            if !p.problem.is_empty() { v.text("problem", p.problem, prose(mut v, l.red, 12.0)) }
         }
-        control(mut v)
     }
 }
 
 fn draw_field(w: Win, l: Look, p: Page, f: Field, mut v: ui.View<Msg>) {
     match f {
+        .UpdateCheck => {
+            let mode = p.auto_update_mode()
+            let on = auto_update_check_on(mode)
+            setting_row(l, "auto-update", "Check for updates", "Asks GitHub at launch and once a day while Bungur is open.", p.own_value("auto-update") is .Some(_), mut v) { mut v =>
+                v.row("seg", ui.Box { w: .Hug, h: pt(26.0), gap: 4.0, align: .Center }) { mut v =>
+                    seg_choice(l, "on", "On", on, true, Msg.Settings(.UpdateCheck(true)), mut v)
+                    seg_choice(l, "off", "Off", !on, true, Msg.Settings(.UpdateCheck(false)), mut v)
+                }
+            }
+        }
+        .UpdateDownload => {
+            let mode = p.auto_update_mode()
+            let checks_on = auto_update_check_on(mode)
+            let can_auto = w.shared.install.can_self_update()
+            let enabled = checks_on && can_auto
+            let on = enabled && auto_update_download_on(mode)
+            let detail = if !can_auto {
+                "Updates for this installation come from your package manager or the release page."
+            } else if !checks_on {
+                "Turn on Check for updates to enable automatic downloads."
+            } else {
+                "Downloads and verifies new releases in the background. Restart is always your choice."
+            }
+            setting_row(l, "auto-update-download", "Download updates automatically", detail, false, mut v) { mut v =>
+                v.row("seg", ui.Box { w: .Hug, h: pt(26.0), gap: 4.0, align: .Center }) { mut v =>
+                    seg_choice(l, "on", "On", on, enabled, Msg.Settings(.UpdateDownload(true)), mut v)
+                    seg_choice(l, "off", "Off", !on, enabled, Msg.Settings(.UpdateDownload(false)), mut v)
+                }
+            }
+        }
+        .CheckNow => {
+            let detail = "Current version $VERSION"
+            setting_row(l, "check-now", "Check for updates now", detail, false, mut v) { mut v =>
+                push_button(l, "check for updates", .Plain, true, Msg.Settings(.CheckNow), mut v)
+            }
+        }
+        .Segment { title, detail, key, options } => {
+            let active = p.value(key) ?? default_option(key)
+            setting_row(l, key, title, detail, p.own_value(key) is .Some(_), mut v) { mut v =>
+                v.row("seg", ui.Box { w: .Hug, h: pt(26.0), gap: 4.0, align: .Center }) { mut v =>
+                    for i in 0..options.len() {
+                        let opt = options[i].clone()
+                        seg_choice(l, "c$i", option_label(key, opt), active == opt, true, Msg.Settings(.Choose { key: key.clone(), value: .Some(opt) }), mut v)
+                    }
+                }
+            }
+        }
         .Pick { title, detail, key, .. } => {
             let now = if p.value(key) is .Some(x) && !x.is_empty() { option_label(key, x) } else { "Default" }
-            form_row(l, key, title, detail, mut v) { mut v => choice_face(l, "face", now, Msg.Settings(.Open(key.clone())), mut v) }
+            setting_row(l, key, title, detail, p.own_value(key) is .Some(_), mut v) { mut v => choice_face(l, "face", now, Msg.Settings(.Open(key.clone())), mut v) }
         }
-        .Text { title, detail, key } => form_row(l, key, title, detail, mut v) { mut v =>
-            v.row("box", ui.Box { w: pt(180.0), h: pt(26.0) }) { mut v =>
+        .Step { title, detail, key, fallback, min, max } => {
+            let cur = p.number_value(key, fallback, min, max)
+            let less = if cur > min { cur - 1 } else { min }
+            let more = if cur < max { cur + 1 } else { max }
+            setting_row(l, key, title, detail, p.own_value(key) is .Some(_), mut v) { mut v =>
+                v.row("step", ui.Box { w: .Hug, h: pt(26.0), gap: 4.0, align: .Center }) { mut v =>
+                    seg_choice(l, "less", "−", false, cur > min, Msg.Settings(.Choose { key: key.clone(), value: .Some("$less") }), mut v)
+                    v.row("now", ui.Box { w: pt(42.0), h: pt(26.0), align: .Center, justify: .Center }) { mut v =>
+                        v.text("t", "$cur", words(mut v, l.ink, 12.5, ui.FACE_MEDIUM))
+                    }
+                    seg_choice(l, "more", "+", false, cur < max, Msg.Settings(.Choose { key: key.clone(), value: .Some("$more") }), mut v)
+                }
+            }
+        }
+        .Text { title, detail, key } => setting_row(l, key, title, detail, p.own_value(key) is .Some(_), mut v) { mut v =>
+            v.row("box", ui.Box { w: pt(140.0), h: pt(26.0) }) { mut v =>
                 let editing = p.edit == key
                 draw_line(l, if editing { p.line.clone() } else { Line.of(p.value(key) ?? "") }, "Default", editing, Msg.Settings(.Edit(key.clone())), mut v)
             }
         }
-        .Tracker => form_row(l, "tracker", "Show AI quota tracker", "Display Claude and Codex usage in the workspace sidebar.", mut v) { mut v =>
+        .Tracker => {
             let on = w.shared.tracker
-            v.stack("switch", ui.Box { w: pt(38.0), h: pt(22.0), style: v.style(ui.Style { bg: .Some(if on { l.accent } else { tint(l, 0.18) }), corners: .Capsule }) }) { mut v =>
-                v.on_click(Msg.Settings(.Tracker))
-                v.describe_click_label(if on { "Hide AI quota tracker" } else { "Show AI quota tracker" })
-                v.stack("knob", at(if on { 18.0 } else { 2.0 }, 2.0)) { mut v => v.rect("dot", ui.Box.fixed(18.0, 18.0).with_style(v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), corners: .Circle }))) }
+            setting_row(l, "tracker", "Usage meters", "Show Claude and Codex usage in the workspace sidebar.", false, mut v) { mut v =>
+                v.row("seg", ui.Box { w: .Hug, h: pt(26.0), gap: 4.0, align: .Center }) { mut v =>
+                    seg_choice(l, "on", "On", on, true, Msg.Settings(.Tracker(true)), mut v)
+                    seg_choice(l, "off", "Off", !on, true, Msg.Settings(.Tracker(false)), mut v)
+                }
             }
         }
-        .Placement => form_row(l, "new-tab-placement", "New button in horizontal tabs", "Choose where the new-tab button appears in horizontal layouts.", mut v) { mut v =>
-            choice_face(l, "face", if w.shared.plus_in_title { "Titlebar" } else { "Tab bar" }, Msg.Settings(.Open("new-tab-placement")), mut v)
+        .Placement => setting_row(l, "new-tab-placement", "New button in horizontal tabs", "Where the new-tab button appears in horizontal layouts.", false, mut v) { mut v =>
+            v.row("seg", ui.Box { w: .Hug, h: pt(26.0), gap: 4.0, align: .Center }) { mut v =>
+                seg_choice(l, "tab", "Tab bar", !w.shared.plus_in_title, true, Msg.Settings(.Placement(false)), mut v)
+                seg_choice(l, "title", "Titlebar", w.shared.plus_in_title, true, Msg.Settings(.Placement(true)), mut v)
+            }
         }
         .Folder => {
-            form_row(l, "folder", "Parent folder", "New worktrees are grouped by repository inside this folder.", mut v) { mut v =>
-                v.row("box", ui.Box { w: .Hug, h: pt(22.0), gap: 8.0, align: .Center }) { mut v =>
-                    v.text("path", middle(p.folder, 34), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+            setting_row(l, "folder", "Parent folder", "New worktrees are grouped by repository inside this folder.", false, mut v) { mut v =>
+                v.row("box", ui.Box { w: .Hug, h: pt(26.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.text("path", middle(p.folder, 30), words(mut v, l.ink, 12.0, ui.FACE_MONO))
                     push_button(l, "Choose…", .Plain, true, Msg.Settings(.ChooseFolder), mut v)
                     push_button(l, "Reset", .Plain, p.folder_set, Msg.Settings(.ResetFolder), mut v)
                 }
             }
-            v.text("note", "Changing this setting does not move existing worktrees.", prose(mut v, l.quiet, 10.0))
+            v.text("note", "Changing this setting does not move existing worktrees.", prose(mut v, l.quiet, 11.0))
         }
-        .CheckNow => v.row("check", ui.Box { w: .Fill, h: pt(44.0), align: .Center }) { mut v => push_button(l, "Check for Updates Now", .Plain, true, Msg.Settings(.CheckNow), mut v) }
+        .HotkeysList => {
+            let editing = p.edit == "hotkeys_query"
+            let raw_q = if editing { p.line.text.clone() } else { p.query.clone() }
+            let want = std.text.ascii_lower_str(raw_q.trim())
+            v.col("hotkeys", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+                v.row("search", ui.Box { w: .Fill, h: pt(28.0) }) { mut v =>
+                    draw_line(l, if editing { p.line.clone() } else { Line.of(p.query) }, "find a command or its keys", editing, Msg.Settings(.Edit("hotkeys_query")), mut v)
+                }
+                v.text("hint", "Key bindings are read-only here. Edit them in your config file.", prose(mut v, l.quiet, 11.0))
+                let shown: u64 = 0
+                for i in 0..p.binds.len() {
+                    let (cmd, chord) = p.binds[i]
+                    if !want.is_empty() && !std.text.ascii_lower_str(cmd).contains(want) && !std.text.ascii_lower_str(chord).contains(want) { continue }
+                    shown += 1
+                    let badge = v.style(ui.Style { bg: .Some(tint(l, 0.08)), radius: 4.0 })
+                    v.row_at("bind", i, ui.Box { w: .Fill, h: pt(28.0), gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("cmd", middle(cmd, 48), words(mut v, l.ink, 12.5, ui.FACE_REGULAR))
+                        v.row("key", ui.Box { w: .Hug, h: pt(22.0), align: .Center, style: badge, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            v.text("t", chord, words(mut v, l.ink, 11.5, ui.FACE_MONO))
+                        }
+                    }
+                }
+                if shown == 0 { v.text("none", "nothing matches.", words(mut v, l.quiet, 12.5, ui.FACE_REGULAR)) }
+            }
+        }
     }
 }
 
@@ -418,29 +536,24 @@ fn draw_field(w: Win, l: Look, p: Page, f: Field, mut v: ui.View<Msg>) {
 fn draw_choices(w: Win, l: Look, p: Page, mut v: ui.View<Msg>) {
     let width: f32 = 260.0
     let lines: Vec<(str, bool, Knob)> = []
-    if p.open == "new-tab-placement" {
-        lines.push(("Tab bar", !w.shared.plus_in_title, Knob.Placement(false)))
-        lines.push(("Titlebar", w.shared.plus_in_title, Knob.Placement(true)))
-    } else {
-        let own = p.own_value(p.open)
-        lines.push(("Default", own is .None, Knob.Choose { key: p.open.clone(), value: .None }))
-        for f in p.fields() {
-            if f is .Pick { key, options, .. } && key == p.open {
-                let now = p.value(key)
-                for c in choices(now, options) { lines.push((option_label(key, c), own is .Some(o) && o == c, Knob.Choose { key: key.clone(), value: .Some(c.clone()) })) }
-            }
+    let own = p.own_value(p.open)
+    lines.push(("Default", own is .None, Knob.Choose { key: p.open.clone(), value: .None }))
+    for f in p.fields() {
+        if f is .Pick { key, options, .. } && key == p.open {
+            let now = p.value(key)
+            for c in choices(now, options) { lines.push((option_label(key, c), own is .Some(o) && o == c, Knob.Choose { key: key.clone(), value: .Some(c.clone()) })) }
         }
     }
-    let h = std.num.min(lines.len().to_f32() * 24.0 + 10.0, 260.0)
-    let top = std.num.max(std.num.min(p.open_y, w.h - h - 8.0), 8.0)
-    let left = std.num.max(std.num.min(p.open_x - width, w.w - width - 8.0), 8.0)
-    let over = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.0)) })
-    v.stack("choices", ui.Box.fill().with_style(over)) { mut v =>
-        v.on_click(Msg.Settings(.Open(p.open.clone())))
-        v.stack("place", at(left, top)) { mut v =>
-            v.stack("menu", ui.Box { w: pt(width), h: pt(h), style: panel(mut v, l) }) { mut v =>
+    let tall = std.num.min(lines.len().to_f32() * 24.0 + 16.0, std.num.max(w.h - 24.0, 48.0))
+    let x = std.num.max(std.num.min(p.open_x - width, w.w - width - 8.0), 8.0)
+    let y = std.num.max(std.num.min(p.open_y, w.h - tall - 8.0), 8.0)
+    let float = v.style(ui.Style { overlay: true })
+    v.stack("choices", ui.Box { w: .Fill, h: .Fill, style: float }) { mut v =>
+        v.on_click(Msg.Settings(.Open("")))
+        v.stack("place", at(x, y)) { mut v =>
+            v.col("menu", ui.Box { w: pt(width), h: pt(tall), style: panel(mut v, l), pad: ui.Insets.all(8.0) }) { mut v =>
                 hold(mut v)
-                v.scroll("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+                v.scroll("list", ui.Box.fill()) { mut v =>
                     for i in 0..lines.len() {
                         let skin = v.style(ui.Style { hover_bg: .Some(l.chosen), radius: 5.0 })
                         v.row_at("choice", i, ui.Box { w: .Fill, h: pt(24.0), gap: 6.0, align: .Center, style: skin, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
