@@ -1,19 +1,18 @@
 name: Deploy website
 
-# Puts the website (site/) on Cloudflare, as wrangler.jsonc describes.
+# Puts the website (site/) on Cloudflare Pages at bungur.pages.dev.
 #
 #   push to main                  deploys when the website, its configuration or this workflow changes
 #   "Run workflow" on GitHub      deploys by hand; choose the main branch
 #
 # Needs these repository secrets:
-#   CLOUDFLARE_API_TOKEN           a Cloudflare API token from the "Edit Cloudflare Workers" template
+#   CLOUDFLARE_API_TOKEN           a Cloudflare API token with Cloudflare Pages: Edit
 #   CLOUDFLARE_ACCOUNT_ID          the account ID from the Cloudflare dashboard
 on:
   push:
     branches: [main]
     paths:
       - site/**
-      - wrangler.jsonc
       - .github/workflows/deploy-site.yml
   workflow_dispatch:
 
@@ -55,3 +54,4 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: "4.177.0"
+          command: pages deploy site --project-name=bungur --branch=main

@@ -7,7 +7,7 @@
 A small terminal for Mac and Linux, with a tab sidebar, splits and git worktrees.<br>
 Written in [Blood](https://github.com/anomalyco/blood). The Mac app is 6.4 MB.
 
-[Website](https://bungur.kvcing.workers.dev) · [Install](#install) · [Configuration](docs/configuration.md) · [Development](docs/development.md)
+[Website](https://bungur.pages.dev) · [Install](#install) · [Configuration](docs/configuration.md) · [Development](docs/development.md)
 
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-dc1f3a)](LICENSE)
 ![Mac and Linux](https://img.shields.io/badge/runs_on-Mac_%7C_Linux-1f1a1b)

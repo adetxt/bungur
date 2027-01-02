@@ -6,7 +6,7 @@
   <description>
     <p>Bungur is a terminal with a tab sidebar, tab groups, splits and Git worktrees. It reads Ghostty's config format.</p>
   </description>
-  <url type="homepage">https://bungur.kvcing.workers.dev</url>
+  <url type="homepage">https://bungur.pages.dev</url>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <launchable type="desktop-id">com.adetxt.bungur.desktop</launchable>
