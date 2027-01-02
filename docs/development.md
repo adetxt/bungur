@@ -57,7 +57,18 @@ refuses to auto-install and falls back to notify-and-link.
 
 ## Website
 
-`site/` is plain HTML, CSS and JavaScript, without a build step; `wrangler.jsonc` tells Cloudflare about it. Its bus is `src/street.blood` in JavaScript. To publish it:
+`site/` is plain HTML, CSS and JavaScript, without a build step; `wrangler.jsonc` tells Cloudflare about it. Its bus is `src/street.blood` in JavaScript.
+
+`.github/workflows/deploy-site.yml` publishes it automatically when a push to `main` changes `site/`, `wrangler.jsonc` or the workflow itself. You can also run "Deploy website" by hand on the Actions page, choosing the `main` branch.
+
+It needs two secrets in the repository's Settings, under Secrets and variables, Actions:
+
+- `CLOUDFLARE_API_TOKEN`: in Cloudflare, open My Profile, API Tokens, and create a token with the **Edit Cloudflare Workers** template for the account that hosts the website.
+- `CLOUDFLARE_ACCOUNT_ID`: copy the account ID from the Cloudflare dashboard, for example from the Workers & Pages overview page.
+
+After adding the secrets, run the workflow by hand for the first deploy. If either secret is missing, the workflow stops and names it.
+
+To publish it yourself instead, for example when the workflow can't run, use:
 
 ```sh
 npx wrangler deploy
