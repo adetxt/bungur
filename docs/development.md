@@ -46,8 +46,14 @@ the GitHub release. To build without releasing, press "Run workflow" on the Acti
 The Mac apps are signed and notarized when the repository has the five secrets that the workflow lists. Notarized releases
 also get `bungur.rb`, the file for a Homebrew tap. Without the secrets, the release notes tell people how to open the app.
 
-Installed Mac apps update themselves from the latest release. They look for a file that ends in `-apple.dmg` or
-`-intel.dmg` and its `.sha256`, so those names must stay.
+Installed Mac apps and Linux AppImages update themselves from the latest release. They look for `-apple.dmg`,
+`-intel.dmg`, `-x86_64.AppImage`, or `-aarch64.AppImage`, plus `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`, so those
+names must stay (the individual DMG `.sha256` files also stay for v0.1.0 clients).
+
+To sign releases, set the repository secret `BUNGUR_RELEASE_SIGNING_KEY` to the standard base64 encoding of the raw
+32-byte Ed25519 signing seed. The `publish` job runs `tools/sign-sums.py` to produce `SHA256SUMS.txt.sig`, which
+Bungur verifies against the embedded public key in `src/update.blood`. If a release has no valid `.sig`, Bungur
+refuses to auto-install and falls back to notify-and-link.
 
 ## Website
 

@@ -74,7 +74,7 @@ Press ⇧⌘P for every command and its key. The most used are:
 Right-click a tab, a group or a terminal for its menu. Drag tabs to reorder them or move them into a group.
 In Finder, a folder's Services menu has "New Bungur Tab Here" and "New Bungur Window Here".
 
-On Linux the keys use Ctrl+Shift, as in ⌃⇧T for a new tab. The quick terminal and installing updates are for macOS only.
+On Linux the keys use Ctrl+Shift, as in ⌃⇧T for a new tab. The quick terminal is for macOS only. In-app update installation works on macOS apps and Linux AppImages; `.deb` and other Linux installs notify and link to the release page. Update options (`auto-update`: `off`, `check`, or `download`) live under Settings → General.
 Keys that work in other apps (`global:`) need a desktop with the GlobalShortcuts portal, such as GNOME 48 or KDE Plasma.
 On GNOME, Bungur's windows use X11 because GNOME draws no title bar for Wayland apps like it. Maximizing and switching
 windows by key work on X11 only.

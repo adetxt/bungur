@@ -102,7 +102,7 @@ keybind = global:ctrl+grave_accent=toggle_quick_terminal
 
 ## Known limits
 
-- The quick terminal and in-app updates are for the Mac only.
+- The quick terminal is for the Mac only. In-app auto-updates work on macOS apps and Linux AppImages; `.deb` and source installs notify and link to the release page.
 - On GNOME, windows use X11, because GNOME draws no title bar for Wayland apps like this one.
 - On Wayland, keys cannot maximize or switch windows.
 
