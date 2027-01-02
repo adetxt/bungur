@@ -88,7 +88,9 @@ figcaption { max-width: 72ch; margin-top: 14px; color: var(--dim) }
 .bar i { display: block; height: 100%; min-width: 4px; background: repeating-linear-gradient(-45deg, var(--far) 0 3px, transparent 3px 8px); border: 1px solid var(--near) }
 .ours .bar i { background: var(--red); border-color: var(--red) }
 .ours { font-weight: 600 }
-.w-terminal { width: 3.7% } .w-bungur { width: 6.6% } .w-angelly { width: 100% }
+
+
+
 .note { max-width: 78ch; color: var(--dim); font-size: 14px }
 
 .config { display: grid; gap: 28px; margin-top: 80px; align-items: center }
@@ -129,7 +131,7 @@ footer a { color: var(--ink) }
   .road { --pt: 12px }
   h1 { font-size: 44px; line-height: 55px }
   .downloads ul, .build { grid-template-columns: 1fr 1fr }
-  .bars > div { grid-template-columns: 190px 1fr 76px }
+  .bars > div { grid-template-columns: 250px 1fr 88px }
   .bar { grid-column: auto; grid-row: auto }
   .bars [role="cell"] { text-align: right }
 }
@@ -145,3 +147,93 @@ footer a { color: var(--ink) }
   footer { grid-template-columns: 1fr 1fr; gap: 64px }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } .button:active { translate: none } }
+
+
+.mo-note { margin-top: 20px }
+.mo-intro { margin-top: 12px; color: var(--dim) }
+.mo-details { margin-top: 12px; font-size: 14px; color: var(--dim) }
+.mo-details summary { cursor: pointer; width: fit-content; text-decoration: underline; text-underline-offset: 4px }
+.mo-details table { width: 100%; border-collapse: collapse; margin-top: 12px; max-width: 720px }
+.mo-details caption { text-align: left; padding-bottom: 8px }
+.mo-details th, .mo-details td { text-align: left; vertical-align: top; padding: 8px; border-bottom: 1px solid var(--line); font-weight: 400 }
+#size :focus-visible { outline: 2px solid var(--red-text); outline-offset: 3px }
+.px { display: block; overflow: visible; max-width: 100% }
+
+.cargo-scene { position:relative; isolation:isolate; overflow:hidden; margin-top:30px; padding:24px 34px 0; background:#111014; border:1px solid var(--line); color:#fff3ec }
+.cargo-sky,.cargo-buildings { position:absolute; inset:0; pointer-events:none; z-index:-1 }
+.cargo-sky i:nth-child(1){left:5%;top:12%}.cargo-sky i:nth-child(2){left:18%;top:28%}.cargo-sky i:nth-child(3){left:31%;top:8%}.cargo-sky i:nth-child(4){left:72%;top:14%}.cargo-sky i:nth-child(5){left:87%;top:30%}.cargo-sky i:nth-child(6){left:94%;top:9%}
+.cargo-sky i { position:absolute;width:3px;height:3px;background:#a59a9c }
+.moon { position:absolute;right:18%;top:28px;width:44px;height:44px;border-radius:50%;background:transparent;box-shadow:10px 8px 0 0 #0 ;}
+.moon { box-shadow:none; background:#d9cfc5; }
+.moon:after { content:"";position:absolute;width:40px;height:40px;border-radius:50%;background:#111014;left:10px;top:-8px }
+.cargo-buildings { top:auto;bottom:40px;height:220px;display:flex;align-items:end;gap:5px }
+.cargo-buildings i { flex:1;height:var(--h);background:repeating-linear-gradient(90deg,#211d20 0 12px,#191619 12px 22px);border-top:4px solid #282225 }
+.cargo-bus { position:relative;animation:cargo-bob 3s ease-in-out infinite; margin-bottom:26px }
+.roof-luggage { width:58%;display:block;margin-left:10%;margin-bottom:-3px;overflow:visible }
+.cargo-body { background:#c9182f;border:3px solid #f05a6b;border-radius:22px 18px 10px 10px;box-shadow:0 8px 0 #74101f;padding:12px 16px 0 }
+.cargo-top { display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;font:16px/22px "Departure Mono",monospace;letter-spacing:.08em }
+.cargo-destination { background:#171314;padding:5px 14px;display:flex;gap:14px;color:#ffb0a8;font-size:16px }
+.cargo-destination { white-space:nowrap; letter-spacing:.04em }
+.cargo-destination b { color:#fff3ec;font-weight:400 }
+.cargo-middle { display:grid;grid-template-columns:1fr 130px;gap:12px }
+.cargo-windows { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px }
+.bus-window { min-width:0;background:#171314;border:4px solid #871323;padding:16px 12px 14px;display:flex;flex-direction:column;align-items:center;text-align:center }
+.bus-window-icon { height:82px;width:100%;display:flex;align-items:center;justify-content:center;margin-bottom:12px }
+.bus-window-icon svg { width:100px;height:82px }
+.bus-window-text { display:flex;flex-direction:column;gap:4px;width:100%;line-height:1.35 }
+.bus-window [role=rowheader] { color:#c9bfba;font-size:13px;text-transform:uppercase }
+.bus-window [role=cell] { font-size:14px;color:#fff3ec }
+.bus-window strong { display:block;font:33px/44px "Departure Mono",monospace;color:#fff3ec }
+.bus-window small { font-size:13px;color:#d8cec8 }
+.bus-window .bus-detail { border-top:1px solid #3b3032;margin-top:10px;padding-top:10px;color:#c9bfba;font-size:12px }
+.cargo-driver { background:#100e0f;border:4px solid #871323;border-radius:0 12px 0 0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:20px;font:44px/44px "Departure Mono",monospace }
+.cargo-driver i { font-style:normal;color:#ff4258;animation:cargo-blink 1.4s steps(2,jump-none) infinite }
+.cargo-driver small { font:600 16px/22px "Spline Sans Mono",monospace;color:#fff3ec;border-top:1px solid #493638;padding-top:12px }
+.cargo-bottom { display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 8px 22px;font:16px/22px "Departure Mono",monospace;letter-spacing:.12em }
+.cargo-plate { background:#f3e8d8;color:#211b1c;padding:2px 12px;font-size:13px;letter-spacing:.04em }
+.cargo-bottom>i { width:32px;height:18px;background:#fff3ec;border-radius:3px;box-shadow:0 0 18px #fff3ec66 }
+.cargo-wheel { position:absolute;bottom:-28px;width:70px;height:70px;border:10px solid #090909;border-radius:50%;background:#b9afaa;box-shadow:0 0 0 5px #74101f }
+.cargo-wheel:before { content:"";position:absolute;inset:8px;border:3px dashed #5e5353;border-radius:50%;animation:cargo-spin 2s linear infinite }
+.cargo-wheel:after { content:"";position:absolute;inset:18px;background:#dc1f3a;border-radius:50% }
+ .wheel-one{left:25%}.wheel-two{right:12%}
+.cargo-road { position:relative;height:40px;margin-inline:-34px;background:#252022;border-top:3px solid #756a6b }
+.cargo-road:after { content:"";position:absolute;inset:20px 0 auto;height:4px;background:repeating-linear-gradient(90deg,#b4a9a3 0 45px,transparent 45px 90px);background-size:90px 4px;animation:cargo-road 1.2s linear infinite }
+.cargo-caption { margin-top:14px;font-size:14px }
+@keyframes cargo-bob {0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}
+@keyframes cargo-spin {to{transform:rotate(360deg)}}
+@keyframes cargo-road {to{background-position-x:-90px}}
+@keyframes cargo-blink {50%{opacity:0}}
+@media(max-width:1000px){
+ .cargo-scene{padding-inline:20px}.cargo-road{margin-inline:-20px}
+ .cargo-middle{grid-template-columns:1fr}
+ .cargo-driver{display:none}
+ .cargo-windows{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .bus-window{flex-direction:row;text-align:left;gap:12px;padding:12px}
+ .bus-window-icon{width:34%;height:76px;flex:none;margin:0}
+ .bus-window-icon svg{width:100%;height:70px}
+ .bus-window-text{width:auto;flex:1}
+ .roof-luggage{width:65%}
+}
+@media(max-width:600px){
+ .cargo-scene{padding:14px 12px 0}
+ .cargo-road{margin-inline:-12px}
+ .cargo-body{padding:10px 8px 0;border-radius:15px 14px 8px 8px}
+ .cargo-top{font-size:11px;letter-spacing:0;margin-bottom:9px}
+ .cargo-destination{font-size:11px;padding:4px 7px;gap:7px}
+ .roof-luggage{width:100%;margin-left:0}
+ .cargo-windows{grid-template-columns:1fr;gap:8px}
+ .bus-window{padding:10px 12px;gap:16px}
+ .bus-window-icon{width:76px;height:70px}
+ .bus-window strong{display:inline;font-size:22px;line-height:30px}
+ .bus-window .bus-detail{border:0;padding:0;margin:0}
+ .cargo-bottom{font-size:11px;padding:16px 6px 25px;letter-spacing:.04em}
+ .cargo-plate{font-size:11px;padding:2px 6px}
+ .cargo-bottom>i{width:18px;height:14px}
+ .cargo-wheel{width:48px;height:48px;bottom:-20px;border-width:7px}
+ .cargo-wheel:before{inset:5px}
+ .cargo-wheel:after{inset:12px}
+ .cargo-bus{margin-bottom:20px}
+}
+@media(prefers-reduced-motion:reduce){
+ .cargo-bus,.cargo-wheel:before,.cargo-road:after,.cargo-driver i{animation:none}
+}
