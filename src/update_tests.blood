@@ -172,3 +172,24 @@ test "direct swap succeeds and rolls back on failure, including paths with space
         } catch { std.sys.IoError { .. } => { assert false } }
     }
 }
+
+test "update wording matches bloodmark across states" {
+    let rel = Release { version: "0.2.0", package: .Some(Asset { name: "Bungur-x86_64.AppImage", url: "https://example", size: 10_000_000 }), installable: true }
+    assert (Update.Checking { quiet: false }).words() == "checking for updates"
+    assert (Update.UpToDate { since: 1 }).words() == "bungur $VERSION is the newest version"
+    assert (Update.Found { release: rel.clone() }).words() == "0.2.0 is out, you have $VERSION"
+    assert (Update.Found { release: rel.clone() }).text() == "0.2.0 is out"
+    assert (Update.Downloading { release: rel.clone(), got: 5_000_000 }).words() == "downloading 0.2.0, 5.0 of 10.0 MB"
+    assert (Update.Downloading { release: rel, got: 5_000_000 }).text() == "0.2.0, 50%"
+    assert (Update.Preparing(50)).words() == "checking the download"
+    assert (Update.Preparing(50)).text() == "checking"
+    assert (Update.Ready { staged: "/tmp/x", version: "0.2.0" }).words() == "0.2.0 is ready"
+    assert (Update.Ready { staged: "/tmp/x", version: "0.2.0" }).text() == "0.2.0 is ready"
+}
+
+test "build info parsing and version info formatting" {
+    let info = parse_build_info("commit=abc1234\ndate=2027-01-02\n")
+    assert info.commit == "abc1234" && info.date == "2027-01-02"
+    let text = version_info_text(info, Install { kind: .AppImage, arch: "x86_64" })
+    assert text.contains("Bungur $VERSION (abc1234, 2027-01-02)") && text.contains("Install: AppImage")
+}

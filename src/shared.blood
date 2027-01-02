@@ -21,6 +21,9 @@ pub struct Shared {
     pub folders: Vec<Folder> = []
     pub meters: Vec<Meter> = [Meter { provider: .Codex }, Meter { provider: .Claude }]
     pub update: Update = .Idle
+    pub build: BuildInfo = BuildInfo {}
+    pub install: Install = Install {}
+    pub copied_version: bool = false
     pub apps: Vec<AppInfo> = []
     pub opener: Option<AppInfo> = .None
     pub tracker: bool = true

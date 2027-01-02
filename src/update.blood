@@ -70,18 +70,57 @@ pub enum Update {
     Ready { staged: str, version: str }
 }
 
-/// The text of the pill at the bottom right; empty when there is none.
+/// Megabytes with one decimal place, e.g. `4.3`.
+pub fn megabytes(bytes: u64) -> str {
+    let tenths = (bytes + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// The short text for the bottom-right update pill; empty when there is none.
 pub fn Update.text(u: Update) -> str {
     match u {
         .Idle => ""
-        .Checking { quiet } => if quiet { "" } else { "Checking for Updates…" }
-        .Found { release } => "Update Available: ${release.version}"
-        .UpToDate { .. } => "No Updates Available"
+        .Checking { quiet } => if quiet { "" } else { "checking for updates" }
+        .Found { release } => "${release.version} is out"
+        .UpToDate { .. } => "bungur $VERSION is the newest version"
         .Failed { why } => why.clone()
-        .Downloading { release, got } => if release.fraction(got) is .Some(f) { "Downloading: ${percent(f)}%" } else { "Downloading…" }
-        .Preparing(share) => "Preparing: $share%"
-        .Ready { .. } => "Restart to Complete Update"
+        .Downloading { release, got } => if release.fraction(got) is .Some(f) { "${release.version}, ${percent(f)}%" } else { "downloading ${release.version}" }
+        .Preparing(_) => "checking"
+        .Ready { version, .. } => "$version is ready"
     }
+}
+
+/// The status line shown inside the About dialog, matching bloodmark's wording.
+pub fn Update.words(u: Update) -> str {
+    match u {
+        .Idle => ""
+        .Checking { .. } => "checking for updates"
+        .UpToDate { .. } => "bungur $VERSION is the newest version"
+        .Found { release } => "${release.version} is out, you have $VERSION"
+        .Downloading { release, got } => {
+            if release.package is .Some(p) && p.size > 0 {
+                "downloading ${release.version}, ${megabytes(got)} of ${megabytes(p.size)} MB"
+            } else {
+                "downloading ${release.version}"
+            }
+        }
+        .Preparing(_) => "checking the download"
+        .Ready { version, .. } => "$version is ready"
+        .Failed { why } => why.clone()
+    }
+}
+
+/// Plain-text version summary placed on the clipboard by "copy version info".
+pub fn version_info_text(build: BuildInfo, install: Install) -> str {
+    let os = if on_mac() { "macOS" } else { "Linux" }
+    let arch = if install.arch.is_empty() { "unknown" } else { install.arch.clone() }
+    let meta = ""
+    if !build.commit.is_empty() { meta.push(" (${build.commit}") }
+    if !build.date.is_empty() {
+        if meta.is_empty() { meta.push(" (${build.date}") } else { meta.push(", ${build.date}") }
+    }
+    if !meta.is_empty() { meta.push(")") }
+    "Bungur $VERSION$meta\nOS: $os ($arch)\nInstall: ${install.label()}"
 }
 
 /// The longer line the command palette shows.

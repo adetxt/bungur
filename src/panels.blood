@@ -70,94 +70,90 @@ fn draw_allowance(w: Win, l: Look, name: str, a: Allowance, mut v: ui.View<Msg>)
     }
 }
 
-// Updates
+// About & Updates
 
-fn fact(l: Look, name: str, value: str, mut v: ui.View<Msg>) {
-    v.row(name, ui.Box { w: .Fill, h: pt(14.0), gap: 6.0, align: .Center }) { mut v =>
-        v.text_box("name", name, pt(60.0), pt(13.0), v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), text_trim: .Cap }))
-        v.text("value", value, words(mut v, l.ink, 11.0, ui.FACE_REGULAR))
-    }
+fn about_version_line(build: BuildInfo) -> str {
+    let out = "version $VERSION"
+    if !build.commit.is_empty() { out.push(" · ${build.commit}") }
+    if !build.date.is_empty() { out.push(" · ${build.date}") }
+    out
 }
-
-fn draw_update(w: Win, l: Look, mut v: ui.View<Msg>) {
-    pop_up(l, w.w - POP_W - 8.0, w.h - 38.0, w, mut v) { mut v =>
-        let info = prose(mut v, l.quiet, 11.0)
-        match w.shared.update {
-            .Idle | .Ready { .. } => {}
-            .Checking { .. } => {
-                v.row("busy", ui.Box { w: .Fill, h: pt(16.0), gap: 10.0, align: .Center }) { mut v =>
-                    spinner("spin", 14.0, l.ink, mut v)
-                    v.text("text", "Checking for updates…", words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
-                }
-                ending(l, "Cancel", .Small, Msg.DropUpdate, mut v)
-            }
-            .Found { release } => {
-                heading(l, "title", "Update Available", mut v)
-                v.col("facts", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    fact(l, "Version:", release.version, mut v)
-                    if release.package is .Some(p) && p.size > 0 { fact(l, "Size:", file_size(p.size), mut v) }
-                    if release.published > 0 { fact(l, "Released:", short_date(release.published + w.shared.zone), mut v) }
-                }
-                v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), gap: 8.0, align: .Center }) { mut v =>
-                    push_button(l, "Skip", .Small, true, Msg.DropUpdate, mut v)
-                    push_button(l, "Later", .Small, true, Msg.DropUpdate, mut v)
-                    v.row("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.rect("none", ui.Box.fixed(1.0, 1.0)) }
-                    push_button(l, "Install and Relaunch", .SmallStrong, true, Msg.InstallUpdate, mut v)
-                }
-                if !release.page.is_empty() { link(l, "notes", "View Release Notes", Msg.OpenUrl(release.page.clone()), mut v) }
-            }
-            .Downloading { release, got } => {
-                heading(l, "title", "Downloading Update", mut v)
-                if release.fraction(got) is .Some(f) {
-                    bar(l, "bar", f, POP_W - 32.0, mut v)
-                    v.text("share", "${percent(f)}%", info)
-                } else { spinner("spin", 14.0, l.ink, mut v) }
-                ending(l, "Cancel", .Small, Msg.DropUpdate, mut v)
-            }
-            .Preparing(share) => {
-                heading(l, "title", "Preparing Update", mut v)
-                bar(l, "bar", share.to_f64() / 100.0, POP_W - 32.0, mut v)
-                v.text("share", "$share%", info)
-            }
-            .UpToDate { .. } => {
-                heading(l, "title", "No Updates Found", mut v)
-                v.text("detail", "You're already running the latest version.", info)
-                ending(l, "OK", .SmallStrong, Msg.DropUpdate, mut v)
-            }
-            .Failed { why } => {
-                heading(l, "title", "Update Failed", mut v)
-                v.text("detail", why, info)
-                v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-                    push_button(l, "OK", .Small, true, Msg.DropUpdate, mut v)
-                    push_button(l, "Retry", .SmallStrong, true, Msg.Do(.CheckUpdates), mut v)
-                }
-            }
-        }
-    }
-}
-
-fn ending(l: Look, label: str, kind: Push, move msg: Msg, mut v: ui.View<Msg>) {
-    v.row("buttons", ui.Box { w: .Fill, h: pt(19.0), align: .Center, justify: .End }) { mut v => push_button(l, label, kind, true, move msg, mut v) }
-}
-
-// About
 
 fn draw_about(w: Win, l: Look, mut v: ui.View<Msg>) {
-    v.stack("place", at(std.num.max((w.w - 320.0) / 2.0, 0.0), std.num.max((w.h - 372.0) / 2.0, 0.0))) { mut v =>
-        v.col("about", ui.Box { w: pt(320.0), h: .Hug, gap: 14.0, align: .Center, style: panel(mut v, l), pad: ui.Insets { left: 32.0, top: 36.0, right: 32.0, bottom: 32.0 } }) { mut v =>
+    let width: f32 = 460.0
+    let bar_w: f32 = 320.0
+    let u = w.shared.update
+    let status = if w.shared.copied_version && u is .Idle { "version info copied" } else { u.words() }
+    let status_color = if u is .Failed { .. } { l.red } else if u is .Idle || u is .UpToDate { .. } || u is .Checking { .. } { l.quiet } else { l.ink }
+    let home = "https://github.com/$RELEASES"
+    v.stack("place", at(std.num.max((w.w - width) / 2.0, 0.0), std.num.max((w.h - 360.0) / 2.0, 0.0))) { mut v =>
+        v.col("about", ui.Box { w: pt(width), h: .Hug, gap: 12.0, align: .Center, style: panel(mut v, l), pad: ui.Insets { left: 28.0, top: 28.0, right: 28.0, bottom: 24.0 } }) { mut v =>
             hold(mut v)
-            if w.picture("app") is .Some(id) { v.image("icon", ui.Size { w: 128.0, h: 128.0 }, id) }
-            v.text("name", "Bungur", words(mut v, l.ink, 22.0, ui.FACE_BOLD))
-            v.row("version", ui.Box { w: .Fill, h: pt(30.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
-                v.text("label", "Version", words(mut v, l.ink, 12.0, ui.FACE_REGULAR))
-                v.row("value", ui.Box { w: .Hug, h: pt(16.0), align: .Center }) { mut v =>
-                    v.on_click(Msg.OpenUrl("https://github.com/$RELEASES/releases/tag/v$VERSION"))
-                    v.text("text", VERSION, words(mut v, l.quiet, 11.0, ui.FACE_MONO))
+            if w.picture("app") is .Some(id) { v.image("icon", ui.Size { w: 72.0, h: 72.0 }, id) }
+            v.text("name", "BUNGUR", words(mut v, l.ink, 26.0, ui.FACE_BOLD))
+            v.text("version", about_version_line(w.shared.build), words(mut v, l.ink, 13.0, ui.FACE_REGULAR))
+            v.row("found", ui.Box { w: .Fill, h: pt(18.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("t", middle(status, 64), words(mut v, status_color, 12.0, ui.FACE_REGULAR))
+            }
+            // Fixed height slot for progress bar so buttons never shift.
+            v.row("bar", ui.Box { w: pt(bar_w), h: pt(8.0), align: .Center, justify: .Center }) { mut v =>
+                match u {
+                    .Downloading { release, got } => {
+                        let frac = release.fraction(got) ?? 0.0
+                        bar(l, "prog", frac, bar_w, mut v)
+                    }
+                    .Preparing(_) => bar(l, "prog", 1.0, bar_w, mut v)
+                    _ => v.rect("spacer", ui.Box.fixed(1.0, 1.0))
                 }
             }
-            v.row("buttons", ui.Box { w: .Fill, h: pt(22.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
-                push_button(l, "Docs", .Plain, true, Msg.OpenUrl("https://github.com/$RELEASES#readme"), mut v)
-                push_button(l, "GitHub", .Plain, true, Msg.OpenUrl("https://github.com/$RELEASES"), mut v)
+            v.row("acts", ui.Box { w: .Hug, h: pt(26.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                match u {
+                    .Downloading { release, .. } => {
+                        push_button(l, "cancel", .Plain, true, Msg.DropUpdate, mut v)
+                        if !release.page.is_empty() { push_button(l, "release page", .Plain, true, Msg.OpenUrl(release.page.clone()), mut v) }
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Preparing(_) => {
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Ready { .. } => {
+                        push_button(l, "restart to update", .Strong, true, Msg.Restart, mut v)
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Found { release } => {
+                        let page = if release.page.is_empty() { "$home/releases/latest" } else { release.page.clone() }
+                        if release.installable {
+                            push_button(l, "download", .Strong, true, Msg.InstallUpdate, mut v)
+                            push_button(l, "release page", .Plain, true, Msg.OpenUrl(page), mut v)
+                        } else {
+                            push_button(l, "release page", .Strong, true, Msg.OpenUrl(page), mut v)
+                            if w.shared.install.kind == .Deb && release.package is .Some(p) {
+                                push_button(l, "download .deb", .Plain, true, Msg.OpenUrl(p.url.clone()), mut v)
+                            }
+                        }
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Failed { .. } => {
+                        push_button(l, "try again", .Strong, true, Msg.Do(.CheckUpdates), mut v)
+                        push_button(l, "website", .Plain, true, Msg.OpenUrl(home.clone()), mut v)
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                    .Idle | .UpToDate { .. } | .Checking { .. } => {
+                        push_button(l, "check for updates", .Plain, !(u is .Checking { .. }), Msg.Do(.CheckUpdates), mut v)
+                        push_button(l, "website", .Plain, true, Msg.OpenUrl(home.clone()), mut v)
+                        push_button(l, "close", .Plain, true, Msg.CloseModal, mut v)
+                    }
+                }
+            }
+            v.row("links", ui.Box { w: .Hug, h: pt(18.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                link(l, "docs", "docs", Msg.OpenUrl("$home#readme"), mut v)
+                v.text("d1", "·", words(mut v, l.quiet, 11.0, ui.FACE_REGULAR))
+                link(l, "github", "GitHub", Msg.OpenUrl(home.clone()), mut v)
+                v.text("d2", "·", words(mut v, l.quiet, 11.0, ui.FACE_REGULAR))
+                link(l, "license", "license and credits", Msg.OpenUrl("$home/blob/main/assets/THEMES-LICENSE.txt"), mut v)
+            }
+            v.row("copy", ui.Box { w: .Hug, h: pt(22.0), align: .Center, justify: .Center }) { mut v =>
+                push_button(l, if w.shared.copied_version { "copied version info" } else { "copy version info" }, .Small, true, Msg.CopyVersionInfo, mut v)
             }
         }
     }

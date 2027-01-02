@@ -88,7 +88,7 @@ fn App.act_window(mut a: App, mut conns: Conns, li: u64, action: Action) needs {
         .Palette => a.open_palette(li)
         .Settings => if !quick { a.open_settings(li) }
         .EditConfig => a.open_settings_file(li)
-        .About => if a.headless || !mac_do("about:$VERSION") { a.lives[li].win.modal = Modal.About }
+        .About => { a.shared.copied_version = false; a.stale = true; a.lives[li].win.modal = Modal.About }
         .CheckUpdates => a.ask_check(li)
         .Worktrees => if !quick { a.open_trees(li) }
         .NewWorktree => if !quick { a.open_tree(li) }
@@ -244,7 +244,13 @@ fn App.open_settings_file(mut a: App, li: u64) needs { std.sys.Fs, std.sys.Proce
 
 /// Looks for an update because the user asked, and says so when that is not possible.
 pub fn App.ask_check(mut a: App, li: u64) {
-    if !a.online { a.tell(li, "Updates are not available", "This copy of Bungur does not use the network."); return }
+    a.shared.copied_version = false
+    a.lives[li].win.modal = Modal.About
+    if !a.online {
+        a.shared.update = .Failed { why: "This copy of Bungur does not use the network." }
+        a.stale = true
+        return
+    }
     a.start_check(false)
 }
 
@@ -358,17 +364,24 @@ fn App.apply_shared(mut a: App, li: u64, move msg: Msg) needs { Desk } {
             a.refresh_quota(p, false, false)
         }
         .AskQuota { provider, allowed } => a.refresh_quota(provider, allowed, true)
-        .ShowUpdate => if a.shared.update is .UpToDate { .. } { a.shared.update = .Idle; a.stale = true } else { a.lives[li].win.modal = Modal.Update }
-        .InstallUpdate => {
-            a.lives[li].win.modal = .None
-            a.start_update()
+        .ShowUpdate => {
+            a.shared.copied_version = false
+            a.stale = true
+            a.lives[li].win.modal = Modal.About
         }
+        .InstallUpdate => a.start_update()
         .DropUpdate => {
+            if a.shared.update is .Downloading { release, .. } { drop_file(part_path(a.updates_folder(), release)) }
             a.shared.update = .Idle
-            a.lives[li].win.modal = .None
             a.stale = true
         }
         .Restart => a.restart(li)
+        .CopyVersionInfo => {
+            let text = version_info_text(a.shared.build, a.shared.install)
+            let _ = a.lives[li].sh.clipboard_write(text)
+            a.shared.copied_version = true
+            a.stale = true
+        }
         _ => {}
     }
 }
